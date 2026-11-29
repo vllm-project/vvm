@@ -1,9 +1,8 @@
 use colored::Colorize;
-use std::path::PathBuf;
 
 use crate::config::Config;
 use crate::errors::VvmError;
-use crate::resolve::VersionSpecifier;
+use crate::resolve::installed_version;
 
 pub fn run(config: &Config, specifier_str: Option<&str>) -> Result<(), VvmError> {
     let specifier_str = match specifier_str {
@@ -11,25 +10,7 @@ pub fn run(config: &Config, specifier_str: Option<&str>) -> Result<(), VvmError>
         None => read_vvmrc()?,
     };
 
-    // Try the raw string as a directory name first (for local-*, etc.)
-    let (dir_name, version_dir) = {
-        let raw_dir = resolve_version_dir(config, &specifier_str)?;
-        if raw_dir.exists() {
-            (specifier_str.clone(), raw_dir)
-        } else {
-            // Fall back to specifier parsing (adds v prefix for releases, etc.)
-            let specifier = VersionSpecifier::parse(&specifier_str)?;
-            let parsed_name = specifier.dir_name();
-            let parsed_dir = resolve_version_dir(config, &parsed_name)?;
-            if !parsed_dir.exists() {
-                return Err(VvmError::VersionNotFound(format!(
-                    "'{}' is not installed. Run: vvm install {}",
-                    parsed_name, specifier_str
-                )));
-            }
-            (parsed_name, parsed_dir)
-        }
-    };
+    let (dir_name, version_dir) = installed_version(config, &specifier_str)?;
 
     // Update the "current" symlink atomically via rename (same as install.rs).
     // Avoids the remove+create window where current doesn't exist, and handles
@@ -57,27 +38,6 @@ pub fn run(config: &Config, specifier_str: Option<&str>) -> Result<(), VvmError>
     }
 
     Ok(())
-}
-
-fn resolve_version_dir(config: &Config, dir_name: &str) -> Result<PathBuf, VvmError> {
-    // Try direct version first
-    let direct = config.versions_dir().join(dir_name);
-    if direct.exists() {
-        return Ok(direct);
-    }
-
-    // Try alias
-    let alias = config.aliases_dir().join(dir_name);
-    if alias.exists() {
-        let target = std::fs::read_link(&alias)?;
-        if target.is_absolute() {
-            return Ok(target);
-        }
-        // Resolve relative symlink from aliases dir
-        return Ok(config.aliases_dir().join(target));
-    }
-
-    Ok(direct)
 }
 
 fn read_vvmrc() -> Result<String, VvmError> {
