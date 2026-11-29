@@ -44,19 +44,20 @@ impl CudaVariant {
     /// `$VVM_CUDA_VARIANT` when building on a host that has no CUDA visible
     /// but will run on one that does.
     pub fn detect() -> Self {
-        // 1. Env var override
-        if let Ok(v) = std::env::var("VVM_CUDA_VARIANT") {
-            if let Some(variant) = Self::from_str_loose(&v) {
-                return variant;
-            }
-        }
+        Self::from_env().unwrap_or_else(Self::detect_system)
+    }
 
-        // 2. nvidia-smi / version.json / nvcc detection
+    pub fn from_env() -> Option<Self> {
+        std::env::var("VVM_CUDA_VARIANT")
+            .ok()
+            .and_then(|v| Self::from_str_loose(&v))
+    }
+
+    pub fn detect_system() -> Self {
         if let Some(cuda_ver) = detect_cuda_version() {
             return map_cuda_version(&cuda_ver);
         }
 
-        // 3. No CUDA found anywhere
         Self::Cpu
     }
 }

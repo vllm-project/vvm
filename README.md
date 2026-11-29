@@ -136,6 +136,8 @@ vvm install 0.18.0 --cuda cpu        # CPU-only
 
 When none of those report a CUDA version, vvm installs the **cpu** build and says so — a GPU wheel picked on no evidence would only fail later at import. On a host with no CUDA visible that will run somewhere with a GPU (a toolkit-less login node, a build container), pass `--cuda cu130` or set `$VVM_CUDA_VARIANT`.
 
+If the installed version uses a different variant from the one you requested with `--cuda` or `VVM_CUDA_VARIANT`, add `--force` to replace that installation.
+
 ### Manage versions
 
 ```bash

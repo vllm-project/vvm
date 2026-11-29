@@ -93,11 +93,17 @@ pub fn run(
     config.ensure_dirs()?;
     venv::ensure_uv()?;
 
-    let cuda = match cuda_override {
-        Some(v) => CudaVariant::from_str_loose(v)
-            .ok_or_else(|| VvmError::UnsupportedVariant(v.to_string()))?,
+    let requested_cuda = match cuda_override {
+        Some(v) => Some(
+            CudaVariant::from_str_loose(v)
+                .ok_or_else(|| VvmError::UnsupportedVariant(v.to_string()))?,
+        ),
+        None => CudaVariant::from_env(),
+    };
+    let cuda = match &requested_cuda {
+        Some(variant) => variant.clone(),
         None => {
-            let detected = CudaVariant::detect();
+            let detected = CudaVariant::detect_system();
             // Auto-detection landing on cpu means nothing here advertised CUDA.
             // Say so — a silently CPU-only vllm is otherwise only discovered
             // much later, when a model fails to load.
@@ -155,7 +161,7 @@ pub fn run(
         );
         if raw_dir.exists() && !is_dynamic_spec && !reclaim_abandoned_install(&raw_dir, spec_str)? {
             if !force {
-                return auto_use(config, spec_str, &raw_dir);
+                return auto_use(config, spec_str, &raw_dir, requested_cuda.as_ref());
             }
             // --force on an existing version dir: reconstruct the specifier
             // from its metadata so the user can pass the directory name.
@@ -239,7 +245,7 @@ pub fn run(
             );
             parked = Some(fsutil::ParkedVersion::park(&version_dir).map_err(VvmError::Io)?);
         } else {
-            return auto_use(config, &dir_name, &version_dir);
+            return auto_use(config, &dir_name, &version_dir, requested_cuda.as_ref());
         }
     }
 
@@ -274,7 +280,7 @@ pub fn run(
         }
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
             // Race: another process created the directory after our existence check.
-            return wait_for_install(config, &version_dir, &dir_name);
+            return wait_for_install(config, &version_dir, &dir_name, requested_cuda.as_ref());
         }
         Err(e) => return Err(VvmError::Io(e)),
     }
@@ -620,13 +626,14 @@ fn auto_use(
     config: &Config,
     dir_name: &str,
     version_dir: &std::path::Path,
+    requested_cuda: Option<&CudaVariant>,
 ) -> Result<(), VvmError> {
     let meta_path = version_dir.join("metadata.json");
     if !meta_path.exists() {
         let lock_path = version_dir.join(".installing");
         if lock_path.exists() {
             // Another process is installing — fall through to wait logic
-            return wait_for_install(config, version_dir, dir_name);
+            return wait_for_install(config, version_dir, dir_name, requested_cuda);
         }
         return Err(VvmError::InvalidSpecifier(format!(
             "'{}' has a partial install (no metadata, no lock). Re-run the install to clean it up automatically.",
@@ -634,9 +641,26 @@ fn auto_use(
         )));
     }
 
+    let metadata = VersionMetadata::load(version_dir);
+    if let Some(requested) = requested_cuda {
+        let installed = metadata.as_ref().map_err(|e| VvmError::CommandFailed {
+            cmd: "install".to_string(),
+            detail: format!("cannot verify the installed variant for '{dir_name}': {e}"),
+        })?;
+        if installed.cuda != requested.as_str() {
+            return Err(VvmError::CommandFailed {
+                cmd: "install".to_string(),
+                detail: format!(
+                    "'{dir_name}' is installed for {}, but {requested} was requested. Re-run with --force to replace this installation.",
+                    installed.cuda
+                ),
+            });
+        }
+    }
+
     // Backfill missing version field (e.g. for nightly installs predating the
     // verify-on-install fix). Cheap python call, only runs when degenerate.
-    if let Ok(mut meta) = VersionMetadata::load(version_dir) {
+    if let Ok(mut meta) = metadata {
         if meta.version.as_deref().unwrap_or("").is_empty() {
             if let Some(v) = quick_capture_version(&version_dir.join("venv")) {
                 meta.version = Some(v);
@@ -668,12 +692,13 @@ fn wait_for_install(
     config: &Config,
     version_dir: &std::path::Path,
     dir_name: &str,
+    requested_cuda: Option<&CudaVariant>,
 ) -> Result<(), VvmError> {
     let meta_path = version_dir.join("metadata.json");
     let lock_path = version_dir.join(".installing");
 
     if meta_path.exists() {
-        return auto_use(config, dir_name, version_dir);
+        return auto_use(config, dir_name, version_dir, requested_cuda);
     }
 
     // Give the lock file up to 500 ms to appear — handles the tiny window between
@@ -686,7 +711,7 @@ fn wait_for_install(
     }
 
     if meta_path.exists() {
-        return auto_use(config, dir_name, version_dir);
+        return auto_use(config, dir_name, version_dir, requested_cuda);
     }
 
     if !lock_path.exists() {
@@ -723,7 +748,7 @@ fn wait_for_install(
 
         if meta_path.exists() {
             sp.finish_and_clear();
-            return auto_use(config, dir_name, version_dir);
+            return auto_use(config, dir_name, version_dir, requested_cuda);
         }
 
         if !lock_path.exists() {
@@ -732,7 +757,7 @@ fn wait_for_install(
             // before the metadata write is visible. A second check closes it.
             if meta_path.exists() {
                 sp.finish_and_clear();
-                return auto_use(config, dir_name, version_dir);
+                return auto_use(config, dir_name, version_dir, requested_cuda);
             }
             sp.finish_and_clear();
             return Err(VvmError::CommandFailed {
