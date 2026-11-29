@@ -258,24 +258,7 @@ fn exec_with_version(
         ));
     }
 
-    // Try raw string as directory name first (handles local-*, raw dir names, etc.)
-    let dir_name = {
-        let raw_dir = config.versions_dir().join(specifier_str);
-        if raw_dir.exists() {
-            specifier_str.to_string()
-        } else {
-            let specifier = resolve::VersionSpecifier::parse(specifier_str)?;
-            specifier.dir_name()
-        }
-    };
-    let version_dir = config.versions_dir().join(&dir_name);
-
-    if !version_dir.exists() {
-        return Err(errors::VvmError::VersionNotFound(format!(
-            "'{}' is not installed",
-            dir_name
-        )));
-    }
+    let (_, version_dir) = resolve::installed_version(config, specifier_str)?;
 
     let venv_path = version_dir.join("venv");
     let bin_dir = venv_path.join("bin");
