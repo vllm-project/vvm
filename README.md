@@ -201,7 +201,7 @@ error: could not resolve 'v0.67' as a branch, tag, or commit in https://github.c
        Close tags: v0.6.17rc1, v0.6.16rc5, v0.6.16rc4, v0.6.16rc3, v0.6.16rc2
 ```
 
-**Version defaults follow the active vllm**, so an extra matches what that vllm was actually tested against rather than whatever upstream `main` happens to be today. `deepgemm` reads `DEEPGEMM_GIT_REF` from `tools/install_deepgemm.sh`; `deepep` and `flashinfer` read `DEEPEP_COMMIT_HASH` / `FLASHINFER_VERSION` from `docker/versions.json` — the manifest vllm's own release images build from. For `--path`/`--compile` installs the files are read straight from your source tree (works offline); for wheel installs they're fetched from GitHub at that install's commit or tag. Each install prints where its pin came from:
+**Version defaults follow the active vllm**, so an extra matches what that vllm was actually tested against rather than whatever upstream `main` happens to be today. `deepgemm` reads the commit **and repo** vllm bundles from `cmake/external_projects/deepgemm.cmake` (recent vllm pins its own fork, `vllm-project/DeepGEMM`), falling back to `tools/install_deepgemm.sh` on older versions; `flashinfer` reads the `flashinfer-python==` pin from `requirements/cuda.txt`, falling back to `FLASHINFER_VERSION` in `docker/versions.json`; `deepep` reads `DEEPEP_COMMIT_HASH` from `docker/versions.json` — the manifest vllm's own release images build from. For `--path`/`--compile` installs the files are read straight from your source tree (works offline); for wheel installs they're fetched from GitHub at that install's commit or tag. Each install prints where its pin came from:
 
 ```
 Installing DeepEP (https://github.com/deepseek-ai/DeepEP.git @ d4f41e4e93) [pin: active vllm]
