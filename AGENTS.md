@@ -18,7 +18,7 @@ cargo clippy --all-targets --all-features -- -D warnings
 
 # Format + manifest sort (CI enforces both)
 cargo fmt --all
-cargo sort -w
+cargo sort
 
 # Build + install to ~/.local/bin + configure shell integration
 ./install.sh
