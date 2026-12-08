@@ -7,6 +7,7 @@ pub enum CudaVariant {
     Cu128,
     Cu129,
     Cu130,
+    Cu132,
     Cpu,
 }
 
@@ -17,6 +18,7 @@ impl CudaVariant {
             Self::Cu128 => "cu128",
             Self::Cu129 => "cu129",
             Self::Cu130 => "cu130",
+            Self::Cu132 => "cu132",
             Self::Cpu => "cpu",
         }
     }
@@ -26,7 +28,30 @@ impl CudaVariant {
             "cu128" => Some(Self::Cu128),
             "cu129" => Some(Self::Cu129),
             "cu130" => Some(Self::Cu130),
+            "cu132" => Some(Self::Cu132),
             "cpu" => Some(Self::Cpu),
+            _ => None,
+        }
+    }
+
+    /// Older variants of the same CUDA major, newest first, that a driver able
+    /// to run `self` also runs (CUDA minor-version compatibility).
+    ///
+    /// Only meaningful for an auto-detected variant: vllm's main branch builds
+    /// cu132, but releases ship cu130 only, so a CUDA 13 host has to settle on
+    /// whichever of the two the requested version actually publishes.
+    pub fn same_major_fallbacks(&self) -> &'static [CudaVariant] {
+        match self {
+            Self::Cu132 => &[Self::Cu130],
+            _ => &[],
+        }
+    }
+
+    /// Oldest uv whose `--torch-backend` accepts this variant, if newer than
+    /// any uv vvm otherwise works with. uv 0.11.28 rejects `cu132` outright.
+    pub fn min_uv_version(&self) -> Option<(u64, u64, u64)> {
+        match self {
+            Self::Cu132 => Some((0, 11, 29)),
             _ => None,
         }
     }
@@ -256,6 +281,14 @@ fn format_arch_list(archs: &BTreeSet<String>, with_ptx: bool) -> String {
 
 /// Map a CUDA version string like "12.8" to the nearest supported variant.
 ///
+/// Mirrors vllm's own `detect_system_cuda_variant` (setup.py): every CUDA 13
+/// host gets cu132, the variant main and nightly are built with. A CUDA 13.0
+/// driver (R580) runs cu132 binaries through minor-version compatibility, and
+/// the cu130 nightly/per-commit indexes stopped receiving builds — mapping
+/// 13.0 to cu130 would pin those hosts to a frozen nightly. Releases still
+/// ship cu130 only; `install` settles that per version via
+/// `same_major_fallbacks`.
+///
 /// A string we can't parse a major version out of counts as "no CUDA
 /// identified" and maps to cpu — guessing a variant here would install a GPU
 /// wheel on evidence we don't actually have.
@@ -273,7 +306,7 @@ fn map_cuda_version(ver: &str) -> CudaVariant {
         // newest supported variant. For a future major that's the closest
         // thing we have; for CUDA 11 nothing would work anyway (vllm ships no
         // cu11x wheel), so failing against the newest is the honest outcome.
-        _ => CudaVariant::Cu130,
+        _ => CudaVariant::Cu132,
     }
 }
 
@@ -348,23 +381,45 @@ mod tests {
 
     #[test]
     fn known_cuda_versions_still_map_to_gpu_variants() {
-        assert_eq!(map_cuda_version("13.1"), CudaVariant::Cu130);
+        assert_eq!(map_cuda_version("13.2"), CudaVariant::Cu132);
+        // A 13.0/13.1 driver runs cu132 binaries (minor-version compat) —
+        // same mapping as vllm's setup.py; cu130 main builds are frozen.
+        assert_eq!(map_cuda_version("13.0"), CudaVariant::Cu132);
+        assert_eq!(map_cuda_version("13.1"), CudaVariant::Cu132);
         assert_eq!(map_cuda_version("12.9"), CudaVariant::Cu129);
         assert_eq!(map_cuda_version("12.10"), CudaVariant::Cu129);
         assert_eq!(map_cuda_version("12.8"), CudaVariant::Cu128);
         // Bare major with no minor is still an identification.
-        assert_eq!(map_cuda_version("13"), CudaVariant::Cu130);
+        assert_eq!(map_cuda_version("13"), CudaVariant::Cu132);
     }
 
     #[test]
     fn unmapped_cuda_majors_fall_back_to_newest_variant() {
         // Future majors get the newest variant we know about, never an older
         // one than CUDA 13 receives.
-        assert_eq!(map_cuda_version("14.0"), CudaVariant::Cu130);
-        assert_eq!(map_cuda_version("99.9"), CudaVariant::Cu130);
+        assert_eq!(map_cuda_version("14.0"), CudaVariant::Cu132);
+        assert_eq!(map_cuda_version("99.9"), CudaVariant::Cu132);
         // Pre-12 majors have no matching vllm wheel at all; newest is as good
         // a target as any.
-        assert_eq!(map_cuda_version("11.8"), CudaVariant::Cu130);
+        assert_eq!(map_cuda_version("11.8"), CudaVariant::Cu132);
+    }
+
+    #[test]
+    fn cu132_parses_and_falls_back_to_cu130_only() {
+        assert_eq!(
+            CudaVariant::from_str_loose("CU132"),
+            Some(CudaVariant::Cu132)
+        );
+        assert_eq!(CudaVariant::Cu132.as_str(), "cu132");
+        assert_eq!(
+            CudaVariant::Cu132.same_major_fallbacks(),
+            &[CudaVariant::Cu130]
+        );
+        // Crossing a major would need a different driver — never a fallback.
+        assert!(CudaVariant::Cu130.same_major_fallbacks().is_empty());
+        assert!(CudaVariant::Cu129.same_major_fallbacks().is_empty());
+        assert_eq!(CudaVariant::Cu132.min_uv_version(), Some((0, 11, 29)));
+        assert_eq!(CudaVariant::Cu130.min_uv_version(), None);
     }
 
     #[test]
