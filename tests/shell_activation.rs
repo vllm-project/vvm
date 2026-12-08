@@ -1,3 +1,4 @@
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -49,8 +50,18 @@ impl Fixture {
             .env("VVM_SECOND", self.data.join("versions/second/venv"))
             .env("VIRTUAL_ENV", "unrelated environment")
             .env_remove("__VVM_PREV_BIN")
-            .output()
-            .unwrap_or_else(|error| panic!("cannot run {shell}: {error}; install fish and zsh"));
+            .output();
+        let output = match output {
+            Ok(output) => output,
+            Err(error)
+                if error.kind() == ErrorKind::NotFound
+                    && std::env::var("VVM_REQUIRE_SHELLS").as_deref() != Ok("1") =>
+            {
+                eprintln!("skipping shell activation test: {shell} was not found");
+                return;
+            }
+            Err(error) => panic!("cannot run {shell}: {error}"),
+        };
         assert!(
             output.status.success(),
             "{shell} exited {}\nstdout: {}\nstderr: {}",
@@ -69,7 +80,7 @@ impl Drop for Fixture {
 
 #[test]
 fn fish_activates_and_switches_versions() {
-    let fixture = Fixture::new("fish 'quotes' \\ $", true);
+    let fixture = Fixture::new("fish 'quotes' \\ $\nnewline", true);
     fixture.run(
         "fish",
         r#"

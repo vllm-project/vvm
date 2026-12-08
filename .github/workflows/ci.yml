@@ -26,3 +26,5 @@ jobs:
       - run: cargo sort --check -w
       - run: cargo clippy --all-targets --all-features -- -D warnings
       - run: cargo test
+        env:
+          VVM_REQUIRE_SHELLS: "1"

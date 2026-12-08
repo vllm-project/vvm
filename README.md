@@ -316,7 +316,7 @@ Each installed version gets its own Python virtual environment under `~/.vvm/ver
 ## Contributing
 
 Development setup and architecture notes live in [AGENTS.md](AGENTS.md).
-Shell integration tests require `fish` and `zsh` in addition to Bash.
+The shell activation tests skip missing shells by default. Set `VVM_REQUIRE_SHELLS=1` to require `bash`, `fish`, and `zsh`, as CI does.
 
 ```bash
 git config core.hooksPath .githooks   # reject unformatted commits locally
