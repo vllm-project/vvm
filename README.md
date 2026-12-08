@@ -167,6 +167,7 @@ vvm unalias stable                    # Remove alias
 ```bash
 vvm exec v0.18.0 -- vllm serve Qwen/Qwen3-0.6B
 vvm exec pr:1234 -- python -c "import vllm; print(vllm.__version__)"
+vvm exec default -- python -V             # Run in an alias without switching versions
 vvm exec branch:main -- pip install flash-attn   # pip → uv pip in the right venv
 ```
 
