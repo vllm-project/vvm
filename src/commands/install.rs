@@ -24,6 +24,16 @@ use crate::metadata::VersionMetadata;
 use crate::resolve::VersionSpecifier;
 use crate::venv;
 
+enum CudaRequestSource {
+    Flag,
+    Environment,
+}
+
+struct RequestedCuda {
+    variant: CudaVariant,
+    source: CudaRequestSource,
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn run(
     config: &Config,
@@ -94,14 +104,18 @@ pub fn run(
     venv::ensure_uv()?;
 
     let requested_cuda = match cuda_override {
-        Some(v) => Some(
-            CudaVariant::from_str_loose(v)
+        Some(v) => Some(RequestedCuda {
+            variant: CudaVariant::from_str_loose(v)
                 .ok_or_else(|| VvmError::UnsupportedVariant(v.to_string()))?,
-        ),
-        None => CudaVariant::from_env(),
+            source: CudaRequestSource::Flag,
+        }),
+        None => CudaVariant::from_env().map(|variant| RequestedCuda {
+            variant,
+            source: CudaRequestSource::Environment,
+        }),
     };
     let cuda = match &requested_cuda {
-        Some(variant) => variant.clone(),
+        Some(requested) => requested.variant.clone(),
         None => {
             let detected = CudaVariant::detect_system();
             // Auto-detection landing on cpu means nothing here advertised CUDA.
@@ -188,6 +202,12 @@ pub fn run(
         } else {
             let spec = parse_with_prompt(spec_str)?;
             let dir_name = spec.dir_name();
+            let installed_dir = config.versions_dir().join(&dir_name);
+            // Changing variants requires --force even when a dynamic spec has
+            // an update. Reject before querying another variant's index or HEAD.
+            if !force && installed_dir.join("metadata.json").exists() {
+                check_installed_variant(&dir_name, &installed_dir, requested_cuda.as_ref())?;
+            }
             let commit_hash = resolve_commit(&spec)?;
             (dir_name, spec, commit_hash)
         }
@@ -213,6 +233,10 @@ pub fn run(
     let mut parked: Option<fsutil::ParkedVersion> = None;
 
     if version_dir.exists() {
+        // Recheck after resolution in case another installer finished meanwhile.
+        if !force && version_dir.join("metadata.json").exists() {
+            check_installed_variant(&dir_name, &version_dir, requested_cuda.as_ref())?;
+        }
         if force {
             println!(
                 "{} existing {} ...",
@@ -621,12 +645,48 @@ fn reclaim_abandoned_install(
     Ok(true)
 }
 
+fn check_installed_variant(
+    dir_name: &str,
+    version_dir: &Path,
+    requested_cuda: Option<&RequestedCuda>,
+) -> Result<Option<VersionMetadata>, VvmError> {
+    let metadata = VersionMetadata::load(version_dir);
+    if let Some(requested) = requested_cuda {
+        let installed = metadata.as_ref().map_err(|e| VvmError::CommandFailed {
+            cmd: "install".to_string(),
+            detail: format!(
+                "cannot verify the installed variant for '{dir_name}': {e}. Re-run with --force to replace this installation."
+            ),
+        })?;
+        if installed.cuda != requested.variant.as_str() {
+            let (source, hint) = match requested.source {
+                CudaRequestSource::Flag => (String::new(), String::new()),
+                CudaRequestSource::Environment => (
+                    format!(" ($VVM_CUDA_VARIANT={})", requested.variant),
+                    format!(
+                        " Or pass --cuda {} to activate the existing installation.",
+                        installed.cuda
+                    ),
+                ),
+            };
+            return Err(VvmError::CommandFailed {
+                cmd: "install".to_string(),
+                detail: format!(
+                    "'{dir_name}' is installed for {}, but {} was requested{source}. Re-run with --force to replace this installation.{hint}",
+                    installed.cuda, requested.variant
+                ),
+            });
+        }
+    }
+    Ok(metadata.ok())
+}
+
 /// Auto-switch to an already-installed version instead of erroring.
 fn auto_use(
     config: &Config,
     dir_name: &str,
     version_dir: &std::path::Path,
-    requested_cuda: Option<&CudaVariant>,
+    requested_cuda: Option<&RequestedCuda>,
 ) -> Result<(), VvmError> {
     let meta_path = version_dir.join("metadata.json");
     if !meta_path.exists() {
@@ -641,26 +701,9 @@ fn auto_use(
         )));
     }
 
-    let metadata = VersionMetadata::load(version_dir);
-    if let Some(requested) = requested_cuda {
-        let installed = metadata.as_ref().map_err(|e| VvmError::CommandFailed {
-            cmd: "install".to_string(),
-            detail: format!("cannot verify the installed variant for '{dir_name}': {e}"),
-        })?;
-        if installed.cuda != requested.as_str() {
-            return Err(VvmError::CommandFailed {
-                cmd: "install".to_string(),
-                detail: format!(
-                    "'{dir_name}' is installed for {}, but {requested} was requested. Re-run with --force to replace this installation.",
-                    installed.cuda
-                ),
-            });
-        }
-    }
-
     // Backfill missing version field (e.g. for nightly installs predating the
     // verify-on-install fix). Cheap python call, only runs when degenerate.
-    if let Ok(mut meta) = metadata {
+    if let Some(mut meta) = check_installed_variant(dir_name, version_dir, requested_cuda)? {
         if meta.version.as_deref().unwrap_or("").is_empty() {
             if let Some(v) = quick_capture_version(&version_dir.join("venv")) {
                 meta.version = Some(v);
@@ -692,7 +735,7 @@ fn wait_for_install(
     config: &Config,
     version_dir: &std::path::Path,
     dir_name: &str,
-    requested_cuda: Option<&CudaVariant>,
+    requested_cuda: Option<&RequestedCuda>,
 ) -> Result<(), VvmError> {
     let meta_path = version_dir.join("metadata.json");
     let lock_path = version_dir.join(".installing");
