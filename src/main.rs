@@ -30,7 +30,7 @@ enum Commands {
     Install {
         /// Version specifier: 0.18.0, stable, commit:abc123, branch:main, pr:1234, nightly
         specifier: Option<String>,
-        /// CUDA variant: cu128, cu129, cu130, cpu (auto-detected if omitted)
+        /// CUDA variant: cu128, cu129, cu130, cu132, cpu (auto-detected if omitted)
         #[arg(long)]
         cuda: Option<String>,
         /// Python executable to use for the virtual environment

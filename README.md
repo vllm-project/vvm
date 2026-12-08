@@ -130,9 +130,12 @@ vvm install --path ~/vllm --force                  # Reinstall (clears the exist
 vvm install 0.18.0 --cuda cu130      # Specific CUDA variant
 vvm install 0.18.0 --cuda cu128      # CUDA 12.8
 vvm install 0.18.0 --cuda cpu        # CPU-only
+vvm install nightly --cuda cu132     # CUDA 13.2 (what main and nightly build)
 # Auto-detected from nvidia-smi, /usr/local/cuda/version.json, or nvcc
 # Works on login nodes where nvidia-smi is unavailable
 ```
+
+Auto-detection follows vllm's own mapping: CUDA 12.9+ → `cu129`, any CUDA 13 → `cu132`. A CUDA 13.0 driver (R580) runs `cu132` builds through CUDA minor-version compatibility, and the `cu129`/`cu130` nightly indexes no longer receive builds. Releases, however, ship `cu130` only (vllm 0.33+), so when an auto-detected `cu132` has no wheel for the requested release or commit, vvm installs `cu130` instead and prints a `Note:`. An explicit `--cuda` or `$VVM_CUDA_VARIANT` is never substituted. `cu132` needs uv ≥ 0.11.29 (`uv self update`).
 
 When none of those report a CUDA version, vvm installs the **cpu** build and says so — a GPU wheel picked on no evidence would only fail later at import. On a host with no CUDA visible that will run somewhere with a GPU (a toolkit-less login node, a build container), pass `--cuda cu130` or set `$VVM_CUDA_VARIANT`.
 

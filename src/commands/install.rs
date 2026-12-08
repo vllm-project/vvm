@@ -114,6 +114,9 @@ pub fn run(
             source: CudaRequestSource::Environment,
         }),
     };
+    // Only an auto-detected variant (neither --cuda nor a valid
+    // $VVM_CUDA_VARIANT) may be settled down to what the target publishes.
+    let auto_variant = requested_cuda.is_none();
     let cuda = match &requested_cuda {
         Some(requested) => requested.variant.clone(),
         None => {
@@ -211,6 +214,24 @@ pub fn run(
             let commit_hash = resolve_commit(&spec)?;
             (dir_name, spec, commit_hash)
         }
+    };
+
+    // A release or commit that is already installed is reused as-is below,
+    // whatever its variant — don't spend wheel-index round-trips settling it.
+    let reusing_static = !force
+        && config
+            .versions_dir()
+            .join(&dir_name)
+            .join("metadata.json")
+            .exists()
+        && matches!(
+            specifier,
+            VersionSpecifier::Release(_) | VersionSpecifier::Commit(_)
+        );
+    let cuda = if auto_variant && local_path.is_none() && !reusing_static {
+        settle_auto_variant(&specifier, &commit_hash, cuda)
+    } else {
+        cuda
     };
 
     // For nightly, the wheel index publishes the exact commit it currently
@@ -351,10 +372,11 @@ pub fn run(
         sp
     };
 
-    // Create venv
+    // Create venv. The uv check sits here, not up front, so reusing an
+    // existing install never demands a uv upgrade it doesn't need.
     spinner.set_message("Creating virtual environment...");
     let venv_path = version_dir.join("venv");
-    if let Err(e) = venv::create_venv(&venv_path, python) {
+    if let Err(e) = ensure_uv_supports(&cuda).and_then(|()| venv::create_venv(&venv_path, python)) {
         spinner.finish_and_clear();
         let _ = std::fs::remove_dir_all(&version_dir);
         return Err(e);
@@ -1351,9 +1373,12 @@ fn find_wheel_url(index_url: &str, cuda: &CudaVariant) -> Result<String, VvmErro
             cmd: "wheel metadata lookup".to_string(),
             detail: format!(
                 "No precompiled wheel found for this commit + {} (HTTP {}).\n\
-                 The wheel may not exist for this variant — try: --cuda cu129",
+                 Checked: {}\n\
+                 Not every variant is built for every commit (main builds cu132; \
+                 cu129/cu130 stopped receiving builds) — pass --cuda to pick another.",
                 cuda.as_str(),
-                resp.status()
+                resp.status(),
+                metadata_url
             ),
         });
     }
@@ -1615,7 +1640,7 @@ fn install_from_local(
                 let err = VvmError::CommandFailed {
                     cmd: "precompiled wheel lookup".to_string(),
                     detail: format!(
-                        "No precompiled wheel found for {}/{}. Try --wheel-commit nightly or --cuda cu129.",
+                        "No precompiled wheel found for {}/{}. Try --wheel-commit nightly, or --cuda for another variant.",
                         std::env::consts::ARCH,
                         cuda.as_str()
                     ),
@@ -2753,7 +2778,7 @@ fn find_release_wheel_url(
             detail: format!(
                 "No vllm {} wheel found for CUDA variant {} (HTTP {})\n\
                  Check: {}\n\
-                 Try a different variant with: vvm install {} --cuda cu129",
+                 This release's variants are listed at https://wheels.vllm.ai/{}/",
                 version,
                 cuda.as_str(),
                 resp.status(),
@@ -2792,7 +2817,7 @@ fn find_release_wheel_url(
         detail: format!(
             "No vllm {} wheel found for {}/{} at {}\n\
              The release may not have a prebuilt wheel for this variant yet.\n\
-             Try a different variant with: vvm install {} --cuda cu129",
+             This release's variants are listed at https://wheels.vllm.ai/{}/",
             version,
             cuda.as_str(),
             arch,
@@ -2813,6 +2838,86 @@ fn commit_index_url(commit: &str, cuda: &CudaVariant) -> String {
     match cuda {
         CudaVariant::Cu129 => format!("https://wheels.vllm.ai/{}", commit),
         other => format!("https://wheels.vllm.ai/{}/{}", commit, other.as_str()),
+    }
+}
+
+/// Settle an auto-detected variant against what the requested version
+/// actually publishes, falling back within the same CUDA major.
+///
+/// Main and nightly build cu132, but releases ship cu130 only (vllm 0.33+),
+/// and commits from before the cu132 switch have no cu132 directory either.
+/// A CUDA 13 host runs both, so rather than failing `vvm install 0.34.0` on a
+/// missing cu132 wheel, use cu130 when that is what exists — and say so.
+/// Only probes when there is a fallback to choose (i.e. cu132 detected), and
+/// keeps the detected variant when neither has a wheel: a commit too fresh to
+/// have wheels yet should hit the normal branch fallback / compile paths with
+/// the variant main actually builds.
+fn settle_auto_variant(
+    specifier: &VersionSpecifier,
+    commit_hash: &Option<String>,
+    detected: CudaVariant,
+) -> CudaVariant {
+    let fallbacks = detected.same_major_fallbacks();
+    if fallbacks.is_empty() {
+        return detected;
+    }
+    let client = wheel_client();
+    let at_commit = |v: &CudaVariant| {
+        commit_hash
+            .as_deref()
+            .is_some_and(|h| lookup_wheel_url(&client, h, v).is_some())
+    };
+    let available = |v: &CudaVariant| match specifier {
+        VersionSpecifier::Release(ver) => {
+            find_release_wheel_url(&release_index_url(ver, v), ver, v).is_ok() || at_commit(v)
+        }
+        VersionSpecifier::Commit(_) | VersionSpecifier::Branch(_) => at_commit(v),
+        // Nightly publishes every live variant; a PR borrows kernels from a
+        // main commit chosen later. Nothing to settle up front.
+        _ => true,
+    };
+    if available(&detected) {
+        return detected;
+    }
+    for fallback in fallbacks {
+        if available(fallback) {
+            eprintln!(
+                "{} no {} wheel for this version — using {} (same CUDA major; pass {} to insist).",
+                "Note:".yellow().bold(),
+                detected.as_str().yellow(),
+                fallback.as_str().yellow(),
+                format!("--cuda {}", detected.as_str()).cyan(),
+            );
+            return fallback.clone();
+        }
+    }
+    detected
+}
+
+/// Fail before the venv is created when the installed uv predates this
+/// variant's `--torch-backend` value — uv would otherwise reject the flag
+/// minutes into the install with a bare clap error.
+fn ensure_uv_supports(cuda: &CudaVariant) -> Result<(), VvmError> {
+    let Some(min) = cuda.min_uv_version() else {
+        return Ok(());
+    };
+    match venv::uv_version() {
+        Some(have) if have < min => Err(VvmError::CommandFailed {
+            cmd: "uv".to_string(),
+            detail: format!(
+                "uv {}.{}.{} does not support --torch-backend={} (needs uv >= {}.{}.{}). \
+                 Run: uv self update",
+                have.0,
+                have.1,
+                have.2,
+                cuda.as_str(),
+                min.0,
+                min.1,
+                min.2
+            ),
+        }),
+        // Unparseable version: let uv itself be the judge.
+        _ => Ok(()),
     }
 }
 

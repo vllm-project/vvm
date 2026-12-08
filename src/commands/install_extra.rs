@@ -756,22 +756,34 @@ fn install_flashinfer_from_wheel(
     Ok(())
 }
 
+/// The flashinfer.ai index subdirectory (`cu130`, ...) serving jit-cache
+/// wheels for a CUDA variant; None for cpu, which has none.
+///
+/// flashinfer publishes no cu132 index: its own `download-kernels` resolves a
+/// torch built for CUDA 13.2 to `whl/cu130` (CUDA 13 minor-version compat),
+/// so cu132 maps there too rather than 404ing.
+fn flashinfer_cu_tag(variant: &cuda::CudaVariant) -> Option<String> {
+    match variant {
+        cuda::CudaVariant::Cpu => None,
+        cuda::CudaVariant::Cu132 => Some("cu130".to_string()),
+        other => Some(other.as_str().to_string()),
+    }
+}
+
 /// Install prebuilt flashinfer nightly wheels (python + cubin + jit-cache).
 ///
 /// Index layout at flashinfer.ai/whl/nightly:
 /// - `/nightly/` hosts flashinfer-python and flashinfer-cubin (CUDA-agnostic).
-/// - `/nightly/cu{128,129,130}/` hosts flashinfer-jit-cache (CUDA-specific).
+/// - `/nightly/cu{128,129,130}/` hosts flashinfer-jit-cache (CUDA-specific;
+///   no cu132 — see `flashinfer_cu_tag`).
 ///
 /// uv needs BOTH indexes because PEP 503 flat listings don't walk subpaths.
 fn install_flashinfer_nightly(venv_path: &Path) -> Result<(), VvmError> {
-    let cu_tag = match cuda::CudaVariant::detect() {
-        cuda::CudaVariant::Cpu => {
-            return Err(VvmError::CommandFailed {
-                cmd: "flashinfer nightly".to_string(),
-                detail: "flashinfer nightly has no CPU wheels".to_string(),
-            });
-        }
-        other => other.as_str().to_string(),
+    let Some(cu_tag) = flashinfer_cu_tag(&cuda::CudaVariant::detect()) else {
+        return Err(VvmError::CommandFailed {
+            cmd: "flashinfer nightly".to_string(),
+            detail: "flashinfer nightly has no CPU wheels".to_string(),
+        });
     };
     let root_index = "https://flashinfer.ai/whl/nightly/".to_string();
     let cu_index = format!("https://flashinfer.ai/whl/nightly/{}", cu_tag);
@@ -1007,10 +1019,7 @@ fn install_flashinfer_companion_caches(
         }
     };
 
-    let cu_tag = match cuda::CudaVariant::detect() {
-        cuda::CudaVariant::Cpu => None,
-        other => Some(other.as_str().to_string()),
-    };
+    let cu_tag = flashinfer_cu_tag(&cuda::CudaVariant::detect());
 
     if is_published_release_version(&version) {
         let Some(cu_tag) = cu_tag else {
@@ -1751,9 +1760,10 @@ impl Drop for TempDir {
 #[cfg(test)]
 mod tests {
     use super::{
-        format_close_tags, is_published_release_version, looks_like_sha, natural_order,
-        parse_deepgemm_git_ref, parse_versions_json_pin, public_version, release_version_from_ref,
-        resolve_remote_sha, summarize_show_config, version_to_tag, wheel_cache_dir,
+        flashinfer_cu_tag, format_close_tags, is_published_release_version, looks_like_sha,
+        natural_order, parse_deepgemm_git_ref, parse_versions_json_pin, public_version,
+        release_version_from_ref, resolve_remote_sha, summarize_show_config, version_to_tag,
+        wheel_cache_dir,
     };
     use crate::config::Config;
     use crate::cuda::CudaVariant;
@@ -1770,6 +1780,23 @@ mod tests {
             resolve_remote_sha("ssh://nonexistent.invalid/repo.git", "3bc9033"),
             None
         );
+    }
+
+    #[test]
+    fn flashinfer_cu_tag_maps_cu132_to_published_cu130_index() {
+        assert_eq!(
+            flashinfer_cu_tag(&CudaVariant::Cu132).as_deref(),
+            Some("cu130")
+        );
+        assert_eq!(
+            flashinfer_cu_tag(&CudaVariant::Cu130).as_deref(),
+            Some("cu130")
+        );
+        assert_eq!(
+            flashinfer_cu_tag(&CudaVariant::Cu129).as_deref(),
+            Some("cu129")
+        );
+        assert_eq!(flashinfer_cu_tag(&CudaVariant::Cpu), None);
     }
 
     #[test]

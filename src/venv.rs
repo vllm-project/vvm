@@ -103,3 +103,46 @@ pub fn ensure_uv() -> Result<String, VvmError> {
     }
     Err(VvmError::UvNotFound)
 }
+
+/// The installed uv's version as (major, minor, patch), from `uv --version`
+/// ("uv 0.11.1 (aarch64-unknown-linux-gnu)"). None if uv can't be run or the
+/// output doesn't parse.
+pub fn uv_version() -> Option<(u64, u64, u64)> {
+    let output = Command::new("uv").arg("--version").output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    parse_uv_version(&String::from_utf8_lossy(&output.stdout))
+}
+
+fn parse_uv_version(text: &str) -> Option<(u64, u64, u64)> {
+    let ver = text.split_whitespace().nth(1)?;
+    let mut parts = ver.split('.').map(|p| {
+        // Tolerate pre-release suffixes like "0.12.0-rc1".
+        p.split(|c: char| !c.is_ascii_digit())
+            .next()
+            .and_then(|d| d.parse::<u64>().ok())
+    });
+    Some((
+        parts.next()??,
+        parts.next()??,
+        parts.next().flatten().unwrap_or(0),
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_uv_version;
+
+    #[test]
+    fn parses_uv_version_output() {
+        assert_eq!(
+            parse_uv_version("uv 0.11.1 (aarch64-unknown-linux-gnu)\n"),
+            Some((0, 11, 1))
+        );
+        assert_eq!(parse_uv_version("uv 0.13.13"), Some((0, 13, 13)));
+        assert_eq!(parse_uv_version("uv 0.12.0-rc1"), Some((0, 12, 0)));
+        assert_eq!(parse_uv_version("uv"), None);
+        assert_eq!(parse_uv_version("garbage text"), None);
+    }
+}
