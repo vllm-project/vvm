@@ -9,9 +9,9 @@ if ! cargo fmt --all -- --check 2>/dev/null; then
     exit 1
 fi
 
-if ! cargo sort --check -w 2>/dev/null; then
+if ! cargo sort --check 2>/dev/null; then
     echo ""
-    echo "ERROR: cargo sort check failed. Run 'cargo sort -w' and re-commit."
+    echo "ERROR: cargo sort check failed. Run 'cargo sort' and re-commit."
     echo ""
     exit 1
 fi

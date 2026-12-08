@@ -21,6 +21,6 @@ jobs:
           tool: cargo-sort
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --all -- --check
-      - run: cargo sort --check -w
+      - run: cargo sort --check
       - run: cargo clippy --all-targets --all-features -- -D warnings
       - run: cargo test
