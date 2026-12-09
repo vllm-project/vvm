@@ -38,8 +38,9 @@ impl CudaVariant {
     /// to run `self` also runs (CUDA minor-version compatibility).
     ///
     /// Only meaningful for an auto-detected variant: vllm's main branch builds
-    /// cu132, but releases ship cu130 only, so a CUDA 13 host has to settle on
-    /// whichever of the two the requested version actually publishes.
+    /// cu132, but releases 0.33-0.34 ship cu130 only (0.35+ ship cu132 only),
+    /// so a CUDA 13 host has to settle on whichever of the two the requested
+    /// version actually publishes.
     pub fn same_major_fallbacks(&self) -> &'static [CudaVariant] {
         match self {
             Self::Cu132 => &[Self::Cu130],
@@ -285,8 +286,8 @@ fn format_arch_list(archs: &BTreeSet<String>, with_ptx: bool) -> String {
 /// host gets cu132, the variant main and nightly are built with. A CUDA 13.0
 /// driver (R580) runs cu132 binaries through minor-version compatibility, and
 /// the cu130 nightly/per-commit indexes stopped receiving builds — mapping
-/// 13.0 to cu130 would pin those hosts to a frozen nightly. Releases still
-/// ship cu130 only; `install` settles that per version via
+/// 13.0 to cu130 would pin those hosts to a frozen nightly. Releases 0.33-0.34
+/// ship cu130 only (0.35+ cu132 only); `install` settles that per version via
 /// `same_major_fallbacks`.
 ///
 /// A string we can't parse a major version out of counts as "no CUDA

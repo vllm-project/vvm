@@ -135,7 +135,7 @@ vvm install nightly --cuda cu132     # CUDA 13.2 (what main and nightly build)
 # Works on login nodes where nvidia-smi is unavailable
 ```
 
-Auto-detection follows vllm's own mapping: CUDA 12.9+ → `cu129`, any CUDA 13 → `cu132`. A CUDA 13.0 driver (R580) runs `cu132` builds through CUDA minor-version compatibility, and the `cu129`/`cu130` nightly indexes no longer receive builds. Releases, however, ship `cu130` only (vllm 0.33+), so when an auto-detected `cu132` has no wheel for the requested release or commit, vvm installs `cu130` instead and prints a `Note:`. An explicit `--cuda` or `$VVM_CUDA_VARIANT` is never substituted. `cu132` needs uv ≥ 0.11.29 (`uv self update`).
+Auto-detection follows vllm's own mapping: CUDA 12.9+ → `cu129`, any CUDA 13 → `cu132`. A CUDA 13.0 driver (R580) runs `cu132` builds through CUDA minor-version compatibility, and the `cu129`/`cu130` nightly indexes no longer receive builds. Releases 0.33–0.34, however, ship `cu130` only (0.35+ ship `cu132` only), so when an auto-detected `cu132` has no wheel for the requested release or commit, vvm installs `cu130` instead and prints a `Note:`. An explicit `--cuda` or `$VVM_CUDA_VARIANT` is never substituted. `cu132` needs uv ≥ 0.11.29 (`uv self update`).
 
 When none of those report a CUDA version, vvm installs the **cpu** build and says so — a GPU wheel picked on no evidence would only fail later at import. On a host with no CUDA visible that will run somewhere with a GPU (a toolkit-less login node, a build container), pass `--cuda cu130` or set `$VVM_CUDA_VARIANT`.
 
@@ -277,9 +277,9 @@ Each installed version gets its own Python virtual environment under `~/.vvm/ver
 
 | Specifier | Source | Strategy |
 |-----------|--------|---------|
-| `0.18.0` | wheels.vllm.ai + PyPI | `uv pip install vllm==0.18.0 --extra-index-url .../cu130` |
-| `nightly` | wheels.vllm.ai/nightly | Direct wheel URL from metadata.json, fallback to recent main commits |
-| `commit:abc123` | wheels.vllm.ai/{commit} | Direct wheel URL; on miss falls back to source mode (cloned commit + nearby wheel) |
+| `0.18.0` | wheels.vllm.ai/0.18.0/{variant} | Direct wheel URL from the release index, then the tag commit's wheel |
+| `nightly` | wheels.vllm.ai/nightly/{variant} | Direct wheel URL from metadata.json, fallback to recent main commits |
+| `commit:abc123` | wheels.vllm.ai/{commit}/{variant} | Direct wheel URL; on miss falls back to source mode (cloned commit + nearby wheel) |
 | `branch:main` | GitHub API → commit → wheels.vllm.ai | Direct wheel URL; fallback walks back 30 recent branch commits |
 | `pr:1234` | GitHub API → commit → wheels.vllm.ai | Direct wheel URL |
 | `--path ~/vllm` | Local repo | `VLLM_USE_PRECOMPILED=1 uv pip install -e ~/vllm` |
