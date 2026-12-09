@@ -1271,29 +1271,13 @@ fn install_from_wheel(
             _ => unreachable!(),
         };
 
-        if matches!(cuda, CudaVariant::Cu129) {
-            // cu129: PyPI has the default wheel for both x86_64 and aarch64
-            let pkg = format!("vllm=={}", version);
-            let args = vec![
-                "pip",
-                "install",
-                &pkg,
-                "--extra-index-url",
-                &torch_idx,
-                "--index-strategy",
-                "unsafe-best-match",
-                &torch_backend,
-                "--no-build-isolation-package",
-                "fastsafetensors",
-            ];
-            return venv::run_in_venv(venv_path, "uv", &args);
-        }
-
-        // Non-cu129: try the release index first, then fall back to the
-        // commit-based wheel for the release tag. This prevents silent
-        // fallback to PyPI's cu129 default.
+        // Every variant, cu129 included, comes from the release index first,
+        // then the commit-based wheel for the release tag. Never `vllm==X`
+        // from PyPI: PyPI carries one build per release, and which CUDA it
+        // targets has changed (cu129 up to 0.19, cu130 from 0.20), so asking
+        // PyPI for "cu129" silently installs a CUDA 13 build on 0.20+.
         let vllm_index_url = release_index_url(version, cuda);
-        let wheel_url = find_release_wheel_url(&vllm_index_url, version, cuda).or_else(|_| {
+        let lookup = find_release_wheel_url(&vllm_index_url, version, cuda).or_else(|_| {
             // Release index empty — look for a commit-based wheel at the tag's
             // commit instead. The SHA was resolved up-front (resolve_commit);
             // re-resolve only if that failed (e.g. transient GitHub error).
@@ -1314,7 +1298,39 @@ fn install_from_wheel(
             };
             let idx = commit_index_url(&hash, cuda);
             find_wheel_url(&idx, cuda)
-        })?;
+        });
+        let wheel_url = match lookup {
+            Ok(url) => url,
+            Err(e) if matches!(cuda, CudaVariant::Cu129) => {
+                if !pypi_default_is_cuda12(version) {
+                    return Err(cu129_release_missing(version, e));
+                }
+                // Releases before cu129 got its own index (<= 0.11 on
+                // aarch64, <= 0.10 everywhere) still have a CUDA 12 build
+                // on PyPI, which runs on any CUDA 12.x driver.
+                eprintln!(
+                    "{} No cu129 wheel for vllm {} on wheels.vllm.ai; installing PyPI's \
+                     build, which targets CUDA 12 for this release.",
+                    "Note:".blue().bold(),
+                    version,
+                );
+                let pkg = format!("vllm=={}", version);
+                let args = vec![
+                    "pip",
+                    "install",
+                    &pkg,
+                    "--extra-index-url",
+                    &torch_idx,
+                    "--index-strategy",
+                    "unsafe-best-match",
+                    &torch_backend,
+                    "--no-build-isolation-package",
+                    "fastsafetensors",
+                ];
+                return venv::run_in_venv(venv_path, "uv", &args);
+            }
+            Err(e) => return Err(e),
+        };
         let args = vec![
             "pip",
             "install",
@@ -2748,6 +2764,28 @@ fn install_from_source(
     Ok(())
 }
 
+/// PyPI's single vllm build per release targeted CUDA 12 before 0.20.0 and
+/// CUDA 13 (cu130) from 0.20.0 on — the unlabeled wheel on wheels.vllm.ai
+/// moved from the cu129 to the cu130 index at that release.
+fn pypi_default_is_cuda12(version: &str) -> bool {
+    version_newer_than("0.20.0", version)
+}
+
+fn cu129_release_missing(version: &str, cause: VvmError) -> VvmError {
+    VvmError::CommandFailed {
+        cmd: "release wheel lookup".to_string(),
+        detail: format!(
+            "No cu129 (CUDA 12.9) wheel of vllm {version} for this platform.\n\
+             0.32.x is the last release with cu129 builds; PyPI's vllm=={version} is a \
+             CUDA 13 build (NVIDIA driver R580+), so it is not installed in cu129's place.\n\
+             On an R580+ driver use a CUDA 13 variant this release publishes (see below); \
+             on CUDA 12, install vllm 0.32.x or older.\n\
+             This release's variants are listed at https://wheels.vllm.ai/{version}/\n\
+             ({cause})"
+        ),
+    }
+}
+
 fn release_index_url(version: &str, cuda: &CudaVariant) -> String {
     // wheels.vllm.ai hosts release wheels with CUDA variant subdirs
     format!("https://wheels.vllm.ai/{}/{}", version, cuda.as_str())
@@ -2798,7 +2836,9 @@ fn find_release_wheel_url(
             let rest = &line[start + 6..];
             if let Some(end) = rest.find('"') {
                 let href = &rest[..end];
-                if href.ends_with(".whl") && href.contains(arch) {
+                let file = href.rsplit('/').next().unwrap_or(href);
+                if href.ends_with(".whl") && href.contains(arch) && wheel_is_version(file, version)
+                {
                     // hrefs are relative (e.g. "../../{commit}/vllm-...whl")
                     let url = if href.starts_with("http") {
                         href.to_string()
@@ -2827,24 +2867,37 @@ fn find_release_wheel_url(
     })
 }
 
-fn nightly_index_url(cuda: &CudaVariant) -> String {
-    match cuda {
-        CudaVariant::Cu129 => "https://wheels.vllm.ai/nightly".to_string(),
-        other => format!("https://wheels.vllm.ai/nightly/{}", other.as_str()),
-    }
+/// Whether a wheel filename is exactly `version` (optionally with a local
+/// label such as `+cu129`, percent-encoded as `%2B` in index hrefs). A
+/// release index can also list its release candidates (0.31.0's cu130 index
+/// carries 0.31.0rc5), which a bare arch match could pick.
+fn wheel_is_version(file: &str, version: &str) -> bool {
+    let Some(rest) = file.strip_prefix(&format!("vllm-{}", version)) else {
+        return false;
+    };
+    rest.starts_with('-') || rest.starts_with('+') || rest.starts_with("%2B")
 }
 
+/// Unqualified `/nightly/` follows main's default variant (cu132 today);
+/// `/nightly/cu129/` is the frozen last cu129 nightly.
+fn nightly_index_url(cuda: &CudaVariant) -> String {
+    commit_index_url("nightly", cuda)
+}
+
+/// Per-commit (and `nightly`) wheel index for a variant. Always the variant
+/// subdirectory: the unqualified `/{commit}/` holds whatever was the default
+/// variant when that commit was built (cu129 up to ~0.19, cu130 after, cu132
+/// on current main), so it is cu129 only by accident of history. The
+/// `/{commit}/cu129/` subdir exists for every commit cu129 was built at.
 fn commit_index_url(commit: &str, cuda: &CudaVariant) -> String {
-    match cuda {
-        CudaVariant::Cu129 => format!("https://wheels.vllm.ai/{}", commit),
-        other => format!("https://wheels.vllm.ai/{}/{}", commit, other.as_str()),
-    }
+    format!("https://wheels.vllm.ai/{}/{}", commit, cuda.as_str())
 }
 
 /// Settle an auto-detected variant against what the requested version
 /// actually publishes, falling back within the same CUDA major.
 ///
-/// Main and nightly build cu132, but releases ship cu130 only (vllm 0.33+),
+/// Main and nightly build cu132, but releases 0.33-0.34 ship cu130 only (0.35+
+/// ship cu132 only),
 /// and commits from before the cu132 switch have no cu132 directory either.
 /// A CUDA 13 host runs both, so rather than failing `vvm install 0.34.0` on a
 /// missing cu132 wheel, use cu130 when that is what exists — and say so.
@@ -2961,11 +3014,6 @@ fn torch_index_url(cuda: &CudaVariant) -> String {
     format!("https://download.pytorch.org/whl/{}", cuda.as_str())
 }
 
-/// Check if a precompiled wheel exists for a given commit and CUDA variant
-/// by HEADing the metadata.json from wheels.vllm.ai.
-///
-/// Uses the same URL structure as `commit_index_url` — cu129 has no variant
-/// subdir (`/{commit}/vllm/metadata.json`), others use `/{commit}/{variant}/`.
 /// Look up the arch-matched wheel URL at a given commit (or "nightly").
 /// Returns None if metadata.json is absent, malformed, or has no entry for
 /// the current architecture. Stricter than a HEAD check — a commit whose
@@ -3780,8 +3828,9 @@ fn set_default_if_first(config: &Config, version_dir: &Path) -> Result<(), VvmEr
 #[cfg(test)]
 mod tests {
     use super::{
-        commit_timestamp, compiled_drift_since, compiled_drift_worktree, find_reusable_compiled,
-        merge_base_with_main, rev_exists, torch_version_at_commit, version_newer_than,
+        commit_index_url, commit_timestamp, compiled_drift_since, compiled_drift_worktree,
+        find_reusable_compiled, merge_base_with_main, nightly_index_url, pypi_default_is_cuda12,
+        rev_exists, torch_version_at_commit, version_newer_than, wheel_is_version,
     };
     use crate::config::Config;
     use crate::cuda::CudaVariant;
@@ -3789,6 +3838,51 @@ mod tests {
     use std::path::{Path, PathBuf};
     use std::process::Command;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn wheel_indexes_always_use_the_variant_subdir() {
+        let commit = "77154ca6116ae34cbfe314beef1016bde9b63989";
+        for (variant, tag) in [
+            (CudaVariant::Cu129, "cu129"),
+            (CudaVariant::Cu130, "cu130"),
+            (CudaVariant::Cu132, "cu132"),
+        ] {
+            assert_eq!(
+                commit_index_url(commit, &variant),
+                format!("https://wheels.vllm.ai/{commit}/{tag}")
+            );
+            assert_eq!(
+                nightly_index_url(&variant),
+                format!("https://wheels.vllm.ai/nightly/{tag}")
+            );
+        }
+    }
+
+    #[test]
+    fn pypi_default_switched_to_cuda13_at_0_20() {
+        assert!(pypi_default_is_cuda12("0.10.0"));
+        assert!(pypi_default_is_cuda12("0.19.1"));
+        assert!(!pypi_default_is_cuda12("0.20.0"));
+        assert!(!pypi_default_is_cuda12("0.32.0"));
+    }
+
+    #[test]
+    fn release_wheel_match_is_exact_version() {
+        let file = "vllm-0.32.0%2Bcu129-cp38-abi3-manylinux_2_28_x86_64.whl";
+        assert!(wheel_is_version(file, "0.32.0"));
+        assert!(wheel_is_version(
+            "vllm-0.31.0-cp38-abi3-manylinux_2_28_aarch64.whl",
+            "0.31.0"
+        ));
+        assert!(!wheel_is_version(
+            "vllm-0.31.0rc5-cp38-abi3-manylinux_2_28_aarch64.whl",
+            "0.31.0"
+        ));
+        assert!(!wheel_is_version(
+            "vllm-0.3.1-cp38-abi3-manylinux1_x86_64.whl",
+            "0.3"
+        ));
+    }
 
     /// Self-cleaning temp directory (mirrors tests/concurrent_install.rs).
     struct TempRepo {
