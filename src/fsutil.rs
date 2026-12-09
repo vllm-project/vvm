@@ -132,8 +132,11 @@ impl Drop for ParkedVersion {
             return;
         }
         // Error paths remove the partial install before returning, but make
-        // sure the original path is free either way.
-        let _ = std::fs::remove_dir_all(&self.original);
+        // sure the original path is free either way. The robust variant
+        // renames first, so the path is freed even when NFS refuses the
+        // physical delete — a plain remove_dir_all left the path occupied and
+        // the rename-back below failed, stranding the old version.
+        let _ = remove_dir_all_robust(&self.original);
         if std::fs::rename(&self.parked, &self.original).is_err()
             && self.parked.try_exists().unwrap_or(false)
         {

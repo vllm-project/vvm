@@ -307,21 +307,28 @@ pub fn run(
                 &lock_path,
                 format!("{}:{}", local_hostname(), std::process::id()),
             ) {
-                let _ = std::fs::remove_dir_all(&version_dir);
+                let _ = remove_dir_all_robust(&version_dir);
                 return Err(VvmError::Io(e));
             }
             // Heartbeat: bump the lock's mtime every 30s so cross-node waiters
-            // can tell an active install from a dead one. Touching through an
-            // open fd cannot resurrect the file after install removes it, and
-            // the thread dies with the process.
-            if let Ok(f) = std::fs::OpenOptions::new().write(true).open(&lock_path) {
-                std::thread::spawn(move || loop {
-                    std::thread::sleep(Duration::from_secs(30));
-                    if f.set_modified(std::time::SystemTime::now()).is_err() {
-                        break;
-                    }
-                });
-            }
+            // can tell an active install from a dead one. Reopen by path on
+            // each tick rather than holding an fd for the whole install: on
+            // NFS an unlinked-but-open file becomes a `.nfs*` silly-rename
+            // entry, which made every cleanup of the version dir fail with
+            // ENOTEMPTY (leaving a ghost version, and blocking the restore of
+            // a parked old version). Opening without O_CREAT still cannot
+            // resurrect the lock after install removes it.
+            let heartbeat_path = lock_path.clone();
+            std::thread::spawn(move || loop {
+                std::thread::sleep(Duration::from_secs(30));
+                let touched = std::fs::OpenOptions::new()
+                    .write(true)
+                    .open(&heartbeat_path)
+                    .and_then(|f| f.set_modified(std::time::SystemTime::now()));
+                if touched.is_err() {
+                    break;
+                }
+            });
         }
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
             // Race: another process created the directory after our existence check.
@@ -342,7 +349,7 @@ pub fn run(
         let restore = parked.as_ref().map(|p| p.restore_paths());
         let _ = ctrlc::set_handler(move || {
             if !INSTALL_FINALIZED.load(Ordering::Relaxed) {
-                let _ = std::fs::remove_dir_all(&cleanup_dir);
+                let _ = remove_dir_all_robust(&cleanup_dir);
                 if let Some((parked, original)) = &restore {
                     let _ = std::fs::rename(parked, original);
                 }
@@ -378,7 +385,7 @@ pub fn run(
     let venv_path = version_dir.join("venv");
     if let Err(e) = ensure_uv_supports(&cuda).and_then(|()| venv::create_venv(&venv_path, python)) {
         spinner.finish_and_clear();
-        let _ = std::fs::remove_dir_all(&version_dir);
+        let _ = remove_dir_all_robust(&version_dir);
         return Err(e);
     }
 
@@ -446,7 +453,7 @@ pub fn run(
 
     if let Err(e) = install_result {
         spinner.finish_and_clear();
-        let _ = std::fs::remove_dir_all(&version_dir);
+        let _ = remove_dir_all_robust(&version_dir);
         let arch = std::env::consts::ARCH;
         let hint = match &specifier {
             VersionSpecifier::Commit(_) | VersionSpecifier::Branch(_) | VersionSpecifier::Pr(_) => {
@@ -528,12 +535,12 @@ pub fn run(
                     }
                     Some(Err(e2)) => {
                         spinner.finish_and_clear();
-                        let _ = std::fs::remove_dir_all(&version_dir);
+                        let _ = remove_dir_all_robust(&version_dir);
                         return Err(e2);
                     }
                     None => {
                         spinner.finish_and_clear();
-                        let _ = std::fs::remove_dir_all(&version_dir);
+                        let _ = remove_dir_all_robust(&version_dir);
                         return Err(e);
                     }
                 }
@@ -577,7 +584,7 @@ pub fn run(
     if let Err(e) = std::os::unix::fs::symlink(&version_dir, &tmp_link)
         .and_then(|_| std::fs::rename(&tmp_link, &current_link))
     {
-        let _ = std::fs::remove_dir_all(&version_dir); // removes lock too
+        let _ = remove_dir_all_robust(&version_dir); // removes lock too
         return Err(VvmError::Io(e));
     }
 
@@ -834,7 +841,7 @@ fn wait_for_install(
         // Detect if the installing process died (e.g. Ctrl+C, kill, OOM)
         if is_lock_stale(&lock_path) {
             sp.finish_and_clear();
-            let _ = std::fs::remove_dir_all(version_dir);
+            let _ = remove_dir_all_robust(version_dir);
             return Err(VvmError::CommandFailed {
                 cmd: "install".to_string(),
                 detail: format!(
