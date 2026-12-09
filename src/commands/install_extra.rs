@@ -1408,36 +1408,36 @@ fn install_deepep(
     let src =
         clone_at_ref(&tmp, repo, git_ref, "DeepEP", &spinner).inspect_err(|_| finish(&spinner))?;
 
-    // CUDA 13 moved CCCL headers under $CUDA_HOME/include/cccl; upstream DeepEP
-    // setup.py only knows about $nvshmem_dir/include. Patch matches vllm's sed.
+    // CUDA 13 moved CCCL headers under $CUDA_HOME/include/cccl. Older DeepEP
+    // setup.py only knew about $nvshmem_dir/include (patched like vllm's sed);
+    // newer ones add the cccl dir themselves, hard-coded to /usr/local/cuda.
     if cuda_major >= 13 {
         let cuda_home =
             std::env::var("CUDA_HOME").unwrap_or_else(|_| "/usr/local/cuda".to_string());
         let setup_py = src.join("setup.py");
         let contents = std::fs::read_to_string(&setup_py).inspect_err(|_| finish(&spinner))?;
-        let needle = "f'{nvshmem_dir}/include']";
-        if !contents.contains(needle) {
-            finish(&spinner);
-            return Err(VvmError::CommandFailed {
-                cmd: "deepep setup.py patch".to_string(),
-                detail: format!(
-                    "expected pattern not found in {} (DeepEP may have changed)",
-                    setup_py.display()
+        match patch_deepep_cccl(&contents, &cuda_home) {
+            CcclPatch::Patched(patched) => {
+                std::fs::write(&setup_py, patched).inspect_err(|_| finish(&spinner))?;
+                log_info(
+                    &spinner,
+                    format!(
+                        "  {} CUDA 13 cccl include patch applied",
+                        "Patched:".blue().bold()
+                    ),
+                );
+            }
+            CcclPatch::AlreadyPresent => {}
+            // An unrecognized layout isn't fatal: the include may well be
+            // handled some other way now, and if not the build error says so.
+            CcclPatch::Unrecognized => log_info(
+                &spinner,
+                format!(
+                    "  {} DeepEP setup.py layout not recognized — skipping the CUDA 13 cccl include patch",
+                    "Warning:".yellow().bold()
                 ),
-            });
-        }
-        let patched = contents.replace(
-            needle,
-            &format!("f'{{nvshmem_dir}}/include', '{}/include/cccl']", cuda_home),
-        );
-        std::fs::write(&setup_py, patched).inspect_err(|_| finish(&spinner))?;
-        log_info(
-            &spinner,
-            format!(
-                "  {} CUDA 13 cccl include patch applied",
-                "Patched:".blue().bold()
             ),
-        );
+        }
     }
 
     let bin_dir = venv_path.join("bin");
@@ -1968,14 +1968,47 @@ impl Drop for TempDir {
     }
 }
 
+/// Outcome of adding `$CUDA_HOME/include/cccl` to DeepEP's include dirs.
+#[derive(Debug, PartialEq)]
+enum CcclPatch {
+    Patched(String),
+    AlreadyPresent,
+    Unrecognized,
+}
+
+/// DeepEP's setup.py has carried the CUDA 13 cccl include in three shapes:
+/// absent (append it after the NVSHMEM include, as vllm's Dockerfile sed did),
+/// hard-coded to `/usr/local/cuda/include/cccl` (repoint it when `$CUDA_HOME`
+/// is elsewhere), or already pointing at `$CUDA_HOME`.
+fn patch_deepep_cccl(contents: &str, cuda_home: &str) -> CcclPatch {
+    let cccl = format!("{}/include/cccl", cuda_home.trim_end_matches('/'));
+    if contents.contains(&format!("'{}'", cccl)) {
+        return CcclPatch::AlreadyPresent;
+    }
+    const HARDCODED: &str = "'/usr/local/cuda/include/cccl'";
+    if contents.contains(HARDCODED) {
+        return CcclPatch::Patched(contents.replace(HARDCODED, &format!("'{}'", cccl)));
+    }
+    if contents.contains("include/cccl") {
+        return CcclPatch::AlreadyPresent;
+    }
+    const NEEDLE: &str = "f'{nvshmem_dir}/include']";
+    if contents.contains(NEEDLE) {
+        return CcclPatch::Patched(
+            contents.replace(NEEDLE, &format!("f'{{nvshmem_dir}}/include', '{}']", cccl)),
+        );
+    }
+    CcclPatch::Unrecognized
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
         flashinfer_cu_tag, format_close_tags, is_published_release_version, looks_like_sha,
         natural_order, parse_deepgemm_cmake_pin, parse_deepgemm_git_ref, parse_requirement_pin,
-        parse_shell_assignment, parse_versions_json_pin, public_version, release_version_from_ref,
-        resolve_remote_sha, summarize_show_config, version_to_tag, wheel_cache_dir,
-        with_deepgemm_build_hint,
+        parse_shell_assignment, parse_versions_json_pin, patch_deepep_cccl, public_version,
+        release_version_from_ref, resolve_remote_sha, summarize_show_config, version_to_tag,
+        wheel_cache_dir, with_deepgemm_build_hint, CcclPatch,
     };
     use crate::config::Config;
     use crate::cuda::CudaVariant;
@@ -2391,5 +2424,30 @@ Total modules: 792
         assert!(!looks_like_sha("0.6.15"));
         // Over 40 chars is not an object name.
         assert!(!looks_like_sha(&"a".repeat(41)));
+    }
+
+    #[test]
+    fn deepep_cccl_patch_handles_all_setup_py_layouts() {
+        let old = "include_dirs.extend([f'{nvshmem_dir}/include'])";
+        assert_eq!(
+            patch_deepep_cccl(old, "/usr/local/cuda-13.0/"),
+            CcclPatch::Patched(
+                "include_dirs.extend([f'{nvshmem_dir}/include', '/usr/local/cuda-13.0/include/cccl'])"
+                    .to_string()
+            )
+        );
+        let hardcoded = "include_dirs = [f'{d}/fmt/include',\n    '/usr/local/cuda/include/cccl']";
+        assert_eq!(
+            patch_deepep_cccl(hardcoded, "/usr/local/cuda"),
+            CcclPatch::AlreadyPresent
+        );
+        assert_eq!(
+            patch_deepep_cccl(hardcoded, "/opt/cuda-13"),
+            CcclPatch::Patched(hardcoded.replace("/usr/local/cuda/", "/opt/cuda-13/"))
+        );
+        assert_eq!(
+            patch_deepep_cccl("include_dirs = []", "/usr/local/cuda"),
+            CcclPatch::Unrecognized
+        );
     }
 }
