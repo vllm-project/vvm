@@ -157,11 +157,47 @@ fn read_file_from_active_vllm(config: &Config, rel_path: &str) -> Option<String>
     resp.text().ok()
 }
 
-/// Read `tools/install_deepgemm.sh` from the active vllm and pull out the
-/// `DEEPGEMM_GIT_REF=...` value.
-fn resolve_deepgemm_ref_from_active_vllm(config: &Config) -> Option<String> {
+/// DeepGEMM as the active vllm builds it: the commit, and the repo it lives
+/// in when vllm names one. The repo matters as much as the ref: some vllm
+/// versions (0.27, 0.30+) pin a commit on vllm's own fork
+/// (vllm-project/DeepGEMM), which a clone of deepseek-ai/DeepGEMM can't
+/// check out; others (0.28, 0.29) pin upstream.
+struct DeepGemmPin {
+    repo: Option<String>,
+    git_ref: String,
+}
+
+/// Find the active vllm's DeepGEMM pin.
+///
+/// vllm has kept it in two places over time:
+///   1. `cmake/external_projects/deepgemm.cmake` — since DeepGEMM was bundled
+///      into the vllm wheel (vllm#37980, 0.20). The only source after
+///      `tools/install_deepgemm.sh` was deleted (vllm#61265, Oct 2026).
+///   2. `tools/install_deepgemm.sh` — the standalone installer, for versions
+///      that predate the CMake integration.
+fn resolve_deepgemm_pin_from_active_vllm(config: &Config) -> Option<DeepGemmPin> {
+    if let Some(pin) = read_file_from_active_vllm(config, "cmake/external_projects/deepgemm.cmake")
+        .and_then(|text| parse_deepgemm_cmake_pin(&text))
+    {
+        return Some(pin);
+    }
     let text = read_file_from_active_vllm(config, "tools/install_deepgemm.sh")?;
-    parse_deepgemm_git_ref(&text)
+    Some(DeepGemmPin {
+        repo: parse_shell_assignment(&text, "DEEPGEMM_GIT_REPO"),
+        git_ref: parse_deepgemm_git_ref(&text)?,
+    })
+}
+
+/// Read the `flashinfer-python==X` pin from the active vllm.
+///
+/// `requirements/cuda.txt` is what `pip install vllm` actually resolves, so it
+/// wins; `docker/versions.json` carried `FLASHINFER_VERSION` too until vllm
+/// dropped it from the Docker ARGs (late 2026), and is kept as the fallback
+/// for versions whose requirements didn't pin it.
+fn resolve_flashinfer_version_from_active_vllm(config: &Config) -> Option<String> {
+    read_file_from_active_vllm(config, "requirements/cuda.txt")
+        .and_then(|text| parse_requirement_pin(&text, "flashinfer-python"))
+        .or_else(|| resolve_versions_json_pin(config, "FLASHINFER_VERSION"))
 }
 
 /// Read a pinned version out of the active vllm's `docker/versions.json`.
@@ -365,18 +401,75 @@ fn parse_versions_json_pin(text: &str, key: &str) -> Option<String> {
 /// Parse `DEEPGEMM_GIT_REF=<sha>` (with optional single/double quotes) from a
 /// shell script. Returns the first match.
 fn parse_deepgemm_git_ref(text: &str) -> Option<String> {
+    parse_shell_assignment(text, "DEEPGEMM_GIT_REF")
+}
+
+/// First `VAR=value` assignment in a shell script, quotes stripped.
+fn parse_shell_assignment(text: &str, var: &str) -> Option<String> {
+    let prefix = format!("{var}=");
     for raw in text.lines() {
-        let line = raw.trim();
-        let Some(rest) = line.strip_prefix("DEEPGEMM_GIT_REF=") else {
+        let Some(rest) = raw.trim().strip_prefix(&prefix) else {
             continue;
         };
         let token = rest.split_whitespace().next()?;
-        let sha = token.trim_matches(|c: char| c == '"' || c == '\'');
-        if !sha.is_empty() {
-            return Some(sha.to_string());
+        let value = token.trim_matches(|c: char| c == '"' || c == '\'');
+        if !value.is_empty() {
+            return Some(value.to_string());
         }
     }
     None
+}
+
+/// The DeepGEMM pin in vllm's `cmake/external_projects/deepgemm.cmake`.
+///
+/// Two layouts exist: early versions inline literals into FetchContent
+/// (`GIT_REPOSITORY https://...` / `GIT_TAG <sha>`); later ones set
+/// `_DEEPGEMM_UPSTREAM_REPO` / `_DEEPGEMM_UPSTREAM_TAG` and pass those as
+/// `${...}`, which is skipped here since it isn't a value.
+fn parse_deepgemm_cmake_pin(text: &str) -> Option<DeepGemmPin> {
+    let mut repo = None;
+    let mut git_ref = None;
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.starts_with('#') {
+            continue;
+        }
+        let value = |rest: &str| -> Option<String> {
+            let v = rest
+                .trim()
+                .trim_end_matches(')')
+                .trim()
+                .trim_matches('"')
+                .trim();
+            (!v.is_empty() && !v.starts_with("${")).then(|| v.to_string())
+        };
+        if let Some(rest) = line
+            .strip_prefix("set(_DEEPGEMM_UPSTREAM_REPO")
+            .or_else(|| line.strip_prefix("GIT_REPOSITORY"))
+        {
+            repo = repo.or_else(|| value(rest));
+        } else if let Some(rest) = line
+            .strip_prefix("set(_DEEPGEMM_UPSTREAM_TAG")
+            .or_else(|| line.strip_prefix("GIT_TAG"))
+        {
+            git_ref = git_ref.or_else(|| value(rest));
+        }
+    }
+    Some(DeepGemmPin {
+        repo,
+        git_ref: git_ref?,
+    })
+}
+
+/// The version an exact `name==X` requirement pins, ignoring comments and
+/// environment markers. Anything looser (`>=`, `~=`) is not a pin.
+fn parse_requirement_pin(text: &str, name: &str) -> Option<String> {
+    text.lines().find_map(|raw| {
+        let line = raw.split('#').next()?.split(';').next()?.trim();
+        let (pkg, version) = line.split_once("==")?;
+        (pkg.trim().eq_ignore_ascii_case(name) && !version.trim().is_empty())
+            .then(|| version.trim().to_string())
+    })
 }
 
 fn install_deepgemm(
@@ -388,21 +481,37 @@ fn install_deepgemm(
     // DeepGEMM requires CUDA 12.8+ (FP8 TMA descriptors on Hopper).
     require_cuda_at_least(12, 8)?;
 
-    let repo = repo_override.unwrap_or("https://github.com/deepseek-ai/DeepGEMM.git");
-    let (git_ref_owned, ref_source) = if let Some(r) = git_ref {
-        (user_ref(repo, r), PIN_FROM_USER)
+    const DEFAULT_REPO: &str = "https://github.com/deepseek-ai/DeepGEMM.git";
+    // The repo follows the pin: a vllm-sourced ref may live only on vllm's
+    // fork, so take vllm's repo with it (unless --repo overrides). A user
+    // --ref without --repo means upstream, as before.
+    let (repo_owned, git_ref_owned, ref_source) = if let Some(r) = git_ref {
+        let repo = repo_override.unwrap_or(DEFAULT_REPO);
+        (repo.to_string(), user_ref(repo, r), PIN_FROM_USER)
     } else {
-        match resolve_deepgemm_ref_from_active_vllm(config) {
-            Some(r) => (r, PIN_FROM_VLLM),
+        match resolve_deepgemm_pin_from_active_vllm(config) {
+            Some(pin) => (
+                repo_override
+                    .map(str::to_string)
+                    .or(pin.repo)
+                    .unwrap_or_else(|| DEFAULT_REPO.to_string()),
+                pin.git_ref,
+                PIN_FROM_VLLM,
+            ),
             None => {
                 eprintln!(
                     "  {} couldn't read DeepGEMM pin from active vllm — falling back to vvm's bundled default",
                     "warning:".yellow().bold()
                 );
-                (FALLBACK_DEEPGEMM_REF.to_string(), PIN_FROM_FALLBACK)
+                (
+                    repo_override.unwrap_or(DEFAULT_REPO).to_string(),
+                    FALLBACK_DEEPGEMM_REF.to_string(),
+                    PIN_FROM_FALLBACK,
+                )
             }
         }
     };
+    let repo: &str = &repo_owned;
     let git_ref: &str = &git_ref_owned;
 
     println!(
@@ -444,7 +553,8 @@ fn install_deepgemm(
             .args(["setup.py", "bdist_wheel"])
             .env("VIRTUAL_ENV", venv_path),
         "python setup.py bdist_wheel",
-    );
+    )
+    .map_err(with_deepgemm_build_hint);
     if build_result.is_err() {
         spinner.finish_and_clear();
     }
@@ -490,14 +600,14 @@ fn install_flashinfer(
     }
 
     let repo = repo_override.unwrap_or("https://github.com/flashinfer-ai/flashinfer.git");
-    // Follow the active vllm's FLASHINFER_VERSION. vllm pins a PyPI version
+    // Follow the active vllm's flashinfer pin. vllm pins a PyPI version
     // ("0.6.15.post1"); upstream tags the matching commit "v0.6.15.post1", so
     // the version maps straight onto a git ref. Pinning also makes the wheel
     // cache actually hit — `main` moves, a tag doesn't.
     let (git_ref_owned, ref_source) = if let Some(r) = git_ref {
         (user_ref(repo, r), PIN_FROM_USER)
     } else {
-        match resolve_versions_json_pin(config, "FLASHINFER_VERSION").map(|v| version_to_tag(&v)) {
+        match resolve_flashinfer_version_from_active_vllm(config).map(|v| version_to_tag(&v)) {
             Some(r) => (r, PIN_FROM_VLLM),
             None => {
                 eprintln!(
@@ -1591,6 +1701,46 @@ fn run_checked(cmd: &mut Command, label: &str) -> Result<(), VvmError> {
     Ok(())
 }
 
+/// Append a fix for build failures with a known system-level cause.
+///
+/// vllm's DeepGEMM fork (pinned by 0.27 and 0.30+) vendors `deep_jit`, which
+/// needs two things a stock host often lacks — and the compiler error alone
+/// names neither the package nor the version:
+///   - `<elfutils/libdwfl.h>`: vllm's build image installs `elfutils-devel`;
+///     most hosts ship only the runtime `libdw1`.
+///   - `<format>` (C++20): GCC >= 13, the same floor vllm documents for
+///     source builds. Ubuntu 22.04's default g++ 11 lacks it.
+fn with_deepgemm_build_hint(err: VvmError) -> VvmError {
+    let VvmError::CommandFailed { cmd, detail } = err else {
+        return err;
+    };
+    let mut hints = Vec::new();
+    if detail.contains("elfutils/libdwfl.h") {
+        hints.push(
+            "this DeepGEMM needs the elfutils development headers — install libdw-dev \
+             (Debian/Ubuntu) or elfutils-devel (RHEL/Fedora), or point CPATH and \
+             LIBRARY_PATH at a prefix that has elfutils/libdwfl.h and libdw.so.",
+        );
+    }
+    if detail.contains("fatal error: format: No such file") {
+        hints.push(
+            "this DeepGEMM needs a C++20 <format> header, i.e. GCC/G++ >= 13 — set CXX \
+             (and CC) to a newer compiler, e.g. CXX=g++-13.",
+        );
+    }
+    if hints.is_empty() {
+        return VvmError::CommandFailed { cmd, detail };
+    }
+    let hints: String = hints.iter().map(|h| format!("\nhint: {h}")).collect();
+    VvmError::CommandFailed {
+        cmd,
+        detail: format!(
+            "{detail}{hints}\nnote: vllm >= 0.20 already bundles DeepGEMM; install-extra \
+             is only needed to override it."
+        ),
+    }
+}
+
 /// Resolve a git ref to a full commit SHA without cloning. Full SHAs pass
 /// through; branch/tag names go through `git ls-remote`. Returns None for
 /// short SHAs, unknown refs, or unreachable remotes — callers fall back to
@@ -1761,12 +1911,14 @@ impl Drop for TempDir {
 mod tests {
     use super::{
         flashinfer_cu_tag, format_close_tags, is_published_release_version, looks_like_sha,
-        natural_order, parse_deepgemm_git_ref, parse_versions_json_pin, public_version,
-        release_version_from_ref, resolve_remote_sha, summarize_show_config, version_to_tag,
-        wheel_cache_dir,
+        natural_order, parse_deepgemm_cmake_pin, parse_deepgemm_git_ref, parse_requirement_pin,
+        parse_shell_assignment, parse_versions_json_pin, public_version, release_version_from_ref,
+        resolve_remote_sha, summarize_show_config, version_to_tag, wheel_cache_dir,
+        with_deepgemm_build_hint,
     };
     use crate::config::Config;
     use crate::cuda::CudaVariant;
+    use crate::errors::VvmError;
 
     #[test]
     fn full_sha_resolves_without_network() {
@@ -1842,6 +1994,130 @@ git checkout "$DEEPGEMM_GIT_REF"
     fn parses_unquoted_pin_with_trailing_comment() {
         let s = "DEEPGEMM_GIT_REF=deadbeef # inline comment\n";
         assert_eq!(parse_deepgemm_git_ref(s).as_deref(), Some("deadbeef"));
+    }
+
+    /// vllm main's deepgemm.cmake (trimmed): the pin sits in `set(...)`
+    /// lines after a long comment, and FetchContent gets `${...}` references.
+    const DEEPGEMM_CMAKE_SET: &str = r#"
+if(DEEPGEMM_SRC_DIR)
+  set(deepgemm_SOURCE_DIR "${DEEPGEMM_SRC_DIR}")
+else()
+  set(_DEEPGEMM_UPSTREAM_REPO "https://github.com/vllm-project/DeepGEMM.git")
+  # Pinned to the fork's dev branch: GIT_TAG deadbeef in a comment
+  set(_DEEPGEMM_UPSTREAM_TAG "e9ba7349966c8fb96d89a2d3475d36d7b62feb7c")
+  FetchContent_Declare(
+      deepgemm
+      GIT_REPOSITORY "${_DEEPGEMM_UPSTREAM_REPO}"
+      GIT_TAG "${_DEEPGEMM_UPSTREAM_TAG}"
+  )
+endif()
+"#;
+
+    /// vllm 0.20.1's deepgemm.cmake: literals inlined into FetchContent.
+    const DEEPGEMM_CMAKE_INLINE: &str = r#"
+  FetchContent_Declare(
+    deepgemm
+    GIT_REPOSITORY https://github.com/deepseek-ai/DeepGEMM.git
+    GIT_TAG 891d57b4db1071624b5c8fa0d1e51cb317fa709f
+    GIT_SUBMODULES "third-party/cutlass" "third-party/fmt"
+  )
+"#;
+
+    #[test]
+    fn deepgemm_build_hint_names_the_missing_elfutils_package() {
+        let missing = VvmError::CommandFailed {
+            cmd: "python setup.py bdist_wheel".to_string(),
+            detail: "exception.hpp:3:10: fatal error: elfutils/libdwfl.h: No such file".to_string(),
+        };
+        let msg = with_deepgemm_build_hint(missing).to_string();
+        assert!(
+            msg.contains("libdw-dev") && msg.contains("elfutils-devel"),
+            "{msg}"
+        );
+        assert!(!msg.contains("GCC"), "{msg}");
+
+        let old_gcc = VvmError::CommandFailed {
+            cmd: "python setup.py bdist_wheel".to_string(),
+            detail: "exception.hpp:12:10: fatal error: format: No such file or directory"
+                .to_string(),
+        };
+        let msg = with_deepgemm_build_hint(old_gcc).to_string();
+        assert!(
+            msg.contains("GCC/G++ >= 13") && msg.contains("CXX="),
+            "{msg}"
+        );
+
+        let other = VvmError::CommandFailed {
+            cmd: "python setup.py bdist_wheel".to_string(),
+            detail: "nvcc fatal: unsupported gpu architecture".to_string(),
+        };
+        assert!(!with_deepgemm_build_hint(other)
+            .to_string()
+            .contains("hint:"));
+    }
+
+    #[test]
+    fn parses_deepgemm_cmake_set_layout_with_fork_repo() {
+        let pin = parse_deepgemm_cmake_pin(DEEPGEMM_CMAKE_SET).unwrap();
+        assert_eq!(
+            pin.repo.as_deref(),
+            Some("https://github.com/vllm-project/DeepGEMM.git")
+        );
+        assert_eq!(pin.git_ref, "e9ba7349966c8fb96d89a2d3475d36d7b62feb7c");
+    }
+
+    #[test]
+    fn parses_deepgemm_cmake_inline_layout() {
+        let pin = parse_deepgemm_cmake_pin(DEEPGEMM_CMAKE_INLINE).unwrap();
+        assert_eq!(
+            pin.repo.as_deref(),
+            Some("https://github.com/deepseek-ai/DeepGEMM.git")
+        );
+        assert_eq!(pin.git_ref, "891d57b4db1071624b5c8fa0d1e51cb317fa709f");
+    }
+
+    #[test]
+    fn deepgemm_cmake_without_literal_tag_is_no_pin() {
+        let only_refs = "GIT_REPOSITORY \"${R}\"\nGIT_TAG \"${T}\"\n";
+        assert!(parse_deepgemm_cmake_pin(only_refs).is_none());
+        assert!(parse_deepgemm_cmake_pin("").is_none());
+    }
+
+    #[test]
+    fn parses_shell_repo_assignment() {
+        let s = "DEEPGEMM_GIT_REPO=\"https://github.com/deepseek-ai/DeepGEMM.git\"\n";
+        assert_eq!(
+            parse_shell_assignment(s, "DEEPGEMM_GIT_REPO").as_deref(),
+            Some("https://github.com/deepseek-ai/DeepGEMM.git")
+        );
+    }
+
+    #[test]
+    fn parses_flashinfer_pin_from_requirements() {
+        // Trimmed from vllm 0.34.0's requirements/cuda.txt.
+        let reqs = "-r common.txt\n\
+                    numba == 0.65.0 # Required for N-gram speculative decoding\n\
+                    # flashinfer-python==0.0.1 in a comment is not a pin\n\
+                    torch==2.14.0\n\
+                    flashinfer-python==0.7.3\n\
+                    flashinfer-cubin==0.7.3 ; platform_machine == 'x86_64'\n";
+        assert_eq!(
+            parse_requirement_pin(reqs, "flashinfer-python").as_deref(),
+            Some("0.7.3")
+        );
+        assert_eq!(
+            parse_requirement_pin(reqs, "flashinfer-cubin").as_deref(),
+            Some("0.7.3")
+        );
+        assert_eq!(
+            parse_requirement_pin(reqs, "numba").as_deref(),
+            Some("0.65.0")
+        );
+        assert_eq!(
+            parse_requirement_pin("flashinfer-python>=0.7\n", "flashinfer-python"),
+            None
+        );
+        assert_eq!(parse_requirement_pin(reqs, "flashinfer"), None);
     }
 
     #[test]
