@@ -1,5 +1,7 @@
 use colored::Colorize;
 use indicatif::{ProgressBar, ProgressStyle};
+
+use super::log_info;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -3076,16 +3078,6 @@ fn resolve_nightly_commit(
         }
     }
     None
-}
-
-/// Print a persistent info line that shows up both under the spinner (non-verbose)
-/// and in verbose mode where the spinner is hidden (plain eprintln).
-fn log_info(spinner: &ProgressBar, msg: String) {
-    if std::env::var("VVM_VERBOSE").is_ok() {
-        eprintln!("{}", msg);
-    } else {
-        spinner.println(msg);
-    }
 }
 
 /// What declining the compile prompt does at a given call site, so the

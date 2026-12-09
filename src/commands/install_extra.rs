@@ -1,5 +1,7 @@
 use colored::Colorize;
 use indicatif::{ProgressBar, ProgressStyle};
+
+use super::log_info;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
@@ -561,7 +563,10 @@ fn install_deepgemm(
     build_result?;
 
     let wheel = find_built_wheel(&src.join("dist"))?;
-    spinner.println(format!("  {} {}", "Wheel:".blue().bold(), wheel.display()));
+    log_info(
+        &spinner,
+        format!("  {} {}", "Wheel:".blue().bold(), wheel.display()),
+    );
 
     spinner.set_message("Installing wheel into venv ...");
     let bin_dir = venv_path.join("bin");
@@ -666,11 +671,14 @@ fn install_flashinfer(
     let resolved_sha =
         ensure_ref_exists(repo, git_ref).inspect_err(|_| spinner.finish_and_clear())?;
     if let Some(version) = pypi_miss {
-        spinner.println(format!(
-            "  {} no published wheel for flashinfer-python {} — building from source",
-            "Note:".yellow().bold(),
-            version
-        ));
+        log_info(
+            &spinner,
+            format!(
+                "  {} no published wheel for flashinfer-python {} — building from source",
+                "Note:".yellow().bold(),
+                version
+            ),
+        );
     }
 
     // Next: the ref resolves to a commit we've already built a wheel for
@@ -701,7 +709,7 @@ fn install_flashinfer(
     }
 
     if let Some(ref archs) = arch_list {
-        spinner.println(format!("  {} {}", "Arches:".blue().bold(), archs));
+        log_info(&spinner, format!("  {} {}", "Arches:".blue().bold(), archs));
     }
 
     let bin_dir = venv_path.join("bin");
@@ -749,18 +757,20 @@ fn install_flashinfer(
                 wheel_cache_dir(config, "flashinfer", sha, &variant, arch_list.as_deref());
             match store_cached_wheel(&cache_dir, &wheel) {
                 Ok(cached) => {
-                    spinner.println(format!(
-                        "  {} {}",
-                        "Cached wheel:".blue().bold(),
-                        cached.display()
-                    ));
+                    log_info(
+                        &spinner,
+                        format!("  {} {}", "Cached wheel:".blue().bold(), cached.display()),
+                    );
                     wheel = cached;
                 }
-                Err(e) => spinner.println(format!(
-                    "  {} could not cache wheel: {}",
-                    "Warning:".yellow().bold(),
-                    e
-                )),
+                Err(e) => log_info(
+                    &spinner,
+                    format!(
+                        "  {} could not cache wheel: {}",
+                        "Warning:".yellow().bold(),
+                        e
+                    ),
+                ),
             }
         }
     }
@@ -810,11 +820,14 @@ fn install_flashinfer_release(
         "uv pip install flashinfer-python",
     )?;
 
-    spinner.println(format!(
-        "  {} flashinfer-python {} (prebuilt, no compile)",
-        "Wheel:".blue().bold(),
-        version
-    ));
+    log_info(
+        spinner,
+        format!(
+            "  {} flashinfer-python {} (prebuilt, no compile)",
+            "Wheel:".blue().bold(),
+            version
+        ),
+    );
     install_flashinfer_companion_caches(venv_path, spinner)?;
     verify_flashinfer(venv_path, spinner);
     spinner.finish_and_clear();
@@ -830,12 +843,15 @@ fn install_flashinfer_from_wheel(
     spinner: &ProgressBar,
     source: &str,
 ) -> Result<(), VvmError> {
-    spinner.println(format!(
-        "  {} {} ({})",
-        "Wheel:".blue().bold(),
-        wheel.display(),
-        source
-    ));
+    log_info(
+        spinner,
+        format!(
+            "  {} {} ({})",
+            "Wheel:".blue().bold(),
+            wheel.display(),
+            source
+        ),
+    );
     spinner.set_message("Installing wheel into venv ...");
 
     let bin_dir = venv_path.join("bin");
@@ -956,10 +972,13 @@ fn install_flashinfer_nightly(venv_path: &Path) -> Result<(), VvmError> {
 /// post-install verification.
 fn verify_flashinfer(venv_path: &Path, spinner: &ProgressBar) {
     if !cuda::has_gpu_access() {
-        spinner.println(format!(
-            "  {} no GPU on this node — skipping `flashinfer show-config`",
-            "Verify:".blue().bold()
-        ));
+        log_info(
+            spinner,
+            format!(
+                "  {} no GPU on this node — skipping `flashinfer show-config`",
+                "Verify:".blue().bold()
+            ),
+        );
         return;
     }
 
@@ -989,10 +1008,13 @@ fn verify_flashinfer(venv_path: &Path, spinner: &ProgressBar) {
         // Stream the full dump (cubin fetches, module registration and all).
         match cmd.status() {
             Ok(s) if s.success() => {}
-            _ => spinner.println(format!(
-                "  {} `flashinfer show-config` failed — the install may not import cleanly",
-                "Warning:".yellow().bold()
-            )),
+            _ => log_info(
+                spinner,
+                format!(
+                    "  {} `flashinfer show-config` failed — the install may not import cleanly",
+                    "Warning:".yellow().bold()
+                ),
+            ),
         }
         return;
     }
@@ -1002,13 +1024,13 @@ fn verify_flashinfer(venv_path: &Path, spinner: &ProgressBar) {
             let stdout = String::from_utf8_lossy(&out.stdout);
             let lines = summarize_show_config(&stdout);
             if lines.is_empty() {
-                spinner.println(format!(
-                    "  {} flashinfer show-config OK",
-                    "Verify:".blue().bold()
-                ));
+                log_info(
+                    spinner,
+                    format!("  {} flashinfer show-config OK", "Verify:".blue().bold()),
+                );
             }
             for l in lines {
-                spinner.println(format!("  {} {}", "Verify:".blue().bold(), l));
+                log_info(spinner, format!("  {} {}", "Verify:".blue().bold(), l));
             }
         }
         Ok(out) => {
@@ -1024,18 +1046,21 @@ fn verify_flashinfer(venv_path: &Path, spinner: &ProgressBar) {
                 t.reverse();
                 t
             };
-            spinner.println(format!(
+            log_info(spinner, format!(
                 "  {} `flashinfer show-config` failed — the install may not import cleanly:\n    {}",
                 "Warning:".yellow().bold(),
                 tail.join("\n    ")
             ));
         }
         Err(e) => {
-            spinner.println(format!(
-                "  {} could not run flashinfer verification: {}",
-                "Warning:".yellow().bold(),
-                e
-            ));
+            log_info(
+                spinner,
+                format!(
+                    "  {} could not run flashinfer verification: {}",
+                    "Warning:".yellow().bold(),
+                    e
+                ),
+            );
         }
     }
 }
@@ -1121,10 +1146,13 @@ fn install_flashinfer_companion_caches(
     let version = match pkg_version(&python, "flashinfer-python") {
         Some(v) => v,
         None => {
-            spinner.println(format!(
-                "  {} could not detect flashinfer version — skipping cubin/jit-cache",
-                "Warning:".yellow().bold()
-            ));
+            log_info(
+                spinner,
+                format!(
+                    "  {} could not detect flashinfer version — skipping cubin/jit-cache",
+                    "Warning:".yellow().bold()
+                ),
+            );
             return Ok(());
         }
     };
@@ -1133,10 +1161,13 @@ fn install_flashinfer_companion_caches(
 
     if is_published_release_version(&version) {
         let Some(cu_tag) = cu_tag else {
-            spinner.println(format!(
-                "  {} CPU build detected — skipping flashinfer-jit-cache (no CPU wheel)",
-                "Skipping companion caches:".blue().bold()
-            ));
+            log_info(
+                spinner,
+                format!(
+                    "  {} CPU build detected — skipping flashinfer-jit-cache (no CPU wheel)",
+                    "Skipping companion caches:".blue().bold()
+                ),
+            );
             remove_stale_flashinfer_companions(&python, venv_path, &version, spinner);
             return Ok(());
         };
@@ -1170,17 +1201,23 @@ fn install_flashinfer_companion_caches(
         )
         .is_ok();
         if cubin_ok {
-            spinner.println(format!(
-                "  {} flashinfer-cubin {}",
-                "Installed:".blue().bold(),
-                version
-            ));
+            log_info(
+                spinner,
+                format!(
+                    "  {} flashinfer-cubin {}",
+                    "Installed:".blue().bold(),
+                    version
+                ),
+            );
         } else {
-            spinner.println(format!(
-                "  {} no flashinfer-cubin wheel for {} — cubins will download on demand",
-                "Warning:".yellow().bold(),
-                version
-            ));
+            log_info(
+                spinner,
+                format!(
+                    "  {} no flashinfer-cubin wheel for {} — cubins will download on demand",
+                    "Warning:".yellow().bold(),
+                    version
+                ),
+            );
         }
 
         // flashinfer-jit-cache is a prebuilt JIT cache, CUDA-and-arch specific
@@ -1188,7 +1225,7 @@ fn install_flashinfer_companion_caches(
         // as a requirement — it buys startup latency, not correctness. Failing
         // to get it is a warning, never an error.
         if std::env::var("VVM_FLASHINFER_NO_JIT_CACHE").is_ok() {
-            spinner.println(format!(
+            log_info(spinner, format!(
                 "  {} flashinfer-jit-cache (VVM_FLASHINFER_NO_JIT_CACHE) — kernels JIT on first use",
                 "Skipping:".blue().bold()
             ));
@@ -1207,24 +1244,27 @@ fn install_flashinfer_companion_caches(
                 "uv pip install flashinfer-jit-cache",
             )
             .is_ok();
-            spinner.println(if jit_ok {
-                format!(
-                    "  {} flashinfer-jit-cache {} ({})",
-                    "Installed:".blue().bold(),
-                    version,
-                    cu_tag
-                )
-            } else {
-                format!(
-                    "  {} no flashinfer-jit-cache wheel for {} ({}) — kernels JIT on first use",
-                    "Warning:".yellow().bold(),
-                    version,
-                    cu_tag
-                )
-            });
+            log_info(
+                spinner,
+                if jit_ok {
+                    format!(
+                        "  {} flashinfer-jit-cache {} ({})",
+                        "Installed:".blue().bold(),
+                        version,
+                        cu_tag
+                    )
+                } else {
+                    format!(
+                        "  {} no flashinfer-jit-cache wheel for {} ({}) — kernels JIT on first use",
+                        "Warning:".yellow().bold(),
+                        version,
+                        cu_tag
+                    )
+                },
+            );
         }
     } else {
-        spinner.println(format!(
+        log_info(spinner, format!(
             "  {} flashinfer is a dev build ({}); no matching flashinfer-cubin / flashinfer-jit-cache wheels",
             "Skipping companion caches:".blue().bold(),
             version
@@ -1253,11 +1293,14 @@ fn remove_stale_flashinfer_companions(
     if stale.is_empty() {
         return;
     }
-    spinner.println(format!(
-        "  {} {} (version mismatch breaks flashinfer import)",
-        "Removing stale companions:".yellow().bold(),
-        stale.join(", ")
-    ));
+    log_info(
+        spinner,
+        format!(
+            "  {} {} (version mismatch breaks flashinfer import)",
+            "Removing stale companions:".yellow().bold(),
+            stale.join(", ")
+        ),
+    );
     let bin_dir = venv_path.join("bin");
     let current_path = std::env::var("PATH").unwrap_or_default();
     let new_path = format!("{}:{}", bin_dir.display(), current_path);
@@ -1388,10 +1431,13 @@ fn install_deepep(
             &format!("f'{{nvshmem_dir}}/include', '{}/include/cccl']", cuda_home),
         );
         std::fs::write(&setup_py, patched).inspect_err(|_| finish(&spinner))?;
-        spinner.println(format!(
-            "  {} CUDA 13 cccl include patch applied",
-            "Patched:".blue().bold()
-        ));
+        log_info(
+            &spinner,
+            format!(
+                "  {} CUDA 13 cccl include patch applied",
+                "Patched:".blue().bold()
+            ),
+        );
     }
 
     let bin_dir = venv_path.join("bin");
@@ -1439,14 +1485,20 @@ fn install_deepep(
                 || a.starts_with("12.")
         })
     {
-        spinner.println(format!(
-            "  {} arch list '{}' has no Hopper/Blackwell entry — DeepEP kernels require sm_90+",
-            "Warning:".yellow().bold(),
-            arch_list
-        ));
+        log_info(
+            &spinner,
+            format!(
+                "  {} arch list '{}' has no Hopper/Blackwell entry — DeepEP kernels require sm_90+",
+                "Warning:".yellow().bold(),
+                arch_list
+            ),
+        );
     }
 
-    spinner.println(format!("  {} {}", "Arches:".blue().bold(), arch_list));
+    log_info(
+        &spinner,
+        format!("  {} {}", "Arches:".blue().bold(), arch_list),
+    );
     spinner.set_message("Building + installing DeepEP (this can take 10-30 min)...");
 
     let mut cmd = Command::new("uv");
@@ -1523,18 +1575,24 @@ fn resolve_nvshmem(
     if let Ok(dir) = std::env::var("NVSHMEM_DIR") {
         let path = PathBuf::from(dir);
         if has_nvshmem_cmake(&path) {
-            spinner.println(format!(
-                "  {} {} (from $NVSHMEM_DIR)",
-                "Using cached NVSHMEM:".blue().bold(),
-                path.display()
-            ));
+            log_info(
+                spinner,
+                format!(
+                    "  {} {} (from $NVSHMEM_DIR)",
+                    "Using cached NVSHMEM:".blue().bold(),
+                    path.display()
+                ),
+            );
             return Ok(path);
         }
-        spinner.println(format!(
-            "  {} $NVSHMEM_DIR={} has no nvshmem-config.cmake, ignoring",
-            "Warning:".yellow().bold(),
-            path.display()
-        ));
+        log_info(
+            spinner,
+            format!(
+                "  {} $NVSHMEM_DIR={} has no nvshmem-config.cmake, ignoring",
+                "Warning:".yellow().bold(),
+                path.display()
+            ),
+        );
     }
 
     // 2. vvm cache
@@ -1542,11 +1600,14 @@ fn resolve_nvshmem(
     let cache_root = config.cache_dir().join("nvshmem").join(&cache_key);
     let cached_nvshmem = cache_root.join("nvshmem");
     if has_nvshmem_cmake(&cached_nvshmem) {
-        spinner.println(format!(
-            "  {} {}",
-            "Using cached NVSHMEM:".blue().bold(),
-            cached_nvshmem.display()
-        ));
+        log_info(
+            spinner,
+            format!(
+                "  {} {}",
+                "Using cached NVSHMEM:".blue().bold(),
+                cached_nvshmem.display()
+            ),
+        );
         return Ok(cached_nvshmem);
     }
 
