@@ -1093,18 +1093,17 @@ fn version_newer_than(a: &str, b: &str) -> bool {
     parts(a) > parts(b)
 }
 
-/// Try nightly index first. If no wheel exists for this arch/variant,
-/// find the most recent main commit with a wheel and install from that.
+/// Try the nightly index first, then look for a recent main commit with a wheel.
+/// The frozen cu129 index returns its lookup error directly.
 fn install_nightly_with_fallback(
     venv_path: &std::path::Path,
     cuda: &CudaVariant,
     spinner: &ProgressBar,
 ) -> Result<(), VvmError> {
     let client = wheel_client();
-    // Fast check: does the nightly index have a wheel for the current arch?
-    let nightly_has_wheel = lookup_wheel_url(&client, "nightly", cuda).is_some();
-
-    if nightly_has_wheel {
+    // The cu129 index is frozen. A walk through recent main commits won't
+    // find a cu129 wheel, so report any error from the nightly index directly.
+    if matches!(cuda, CudaVariant::Cu129) || lookup_wheel_url(&client, "nightly", cuda).is_some() {
         let spec = VersionSpecifier::Nightly;
         return install_from_wheel(venv_path, &spec, cuda, &Some("nightly".to_string()));
     }
@@ -3051,15 +3050,39 @@ fn lookup_wheel_url(
     None
 }
 
-/// Resolve what commit the nightly wheel index currently points to.
-/// Parses the 40-char hex segment from the wheel `path` in metadata.json
-/// (e.g. `../../39d5fa96a7c687f9ed7e14a5a52064965356cede/...whl`).
+/// Resolve the variant's nightly commit for update checks.
 fn resolve_nightly_commit(
     client: &reqwest::blocking::Client,
     cuda: &CudaVariant,
 ) -> Option<String> {
+    let (commit, version) = resolve_nightly_build(client, &nightly_index_url(cuda))?;
+    // CPU nightlies build independently of the default CUDA nightly.
+    if !matches!(cuda, CudaVariant::Cpu)
+        && resolve_nightly_build(client, "https://wheels.vllm.ai/nightly")
+            .is_some_and(|(default_commit, _)| default_commit != commit)
+    {
+        let version = version.as_deref().unwrap_or(&commit);
+        let version = version
+            .split_once('+')
+            .map_or(version, |(public, _)| public);
+        eprintln!(
+            "  {} {} nightly is at {}. The default nightly points to a different commit.",
+            "Note:".yellow().bold(),
+            cuda.as_str(),
+            version
+        );
+    }
+    Some(commit)
+}
+
+/// Read the version and commit from the nightly wheel metadata for this arch.
+/// Parses the 40-char hex segment from the wheel `path` in metadata.json
+/// (e.g. `../../39d5fa96a7c687f9ed7e14a5a52064965356cede/...whl`).
+fn resolve_nightly_build(
+    client: &reqwest::blocking::Client,
+    index_url: &str,
+) -> Option<(String, Option<String>)> {
     let arch = std::env::consts::ARCH;
-    let index_url = commit_index_url("nightly", cuda);
     let metadata_url = format!("{}/vllm/metadata.json", index_url.trim_end_matches('/'));
     let resp = client.get(&metadata_url).send().ok()?;
     if !resp.status().is_success() {
@@ -3072,7 +3095,8 @@ fn resolve_nightly_commit(
         if platform.contains(arch) && !path.is_empty() {
             for seg in path.split('/') {
                 if seg.len() == 40 && seg.chars().all(|c| c.is_ascii_hexdigit()) {
-                    return Some(seg.to_string());
+                    let version = entry["version"].as_str().map(str::to_owned);
+                    return Some((seg.to_string(), version));
                 }
             }
         }
